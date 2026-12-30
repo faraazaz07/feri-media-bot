@@ -200,26 +200,26 @@ LANGUAGES = {
         "button": "🇮🇷 فارسی",
         "welcome": "اینجا میتونی اهنگی رو که میخوای پیدا کنی فقط کافیه یه تیکشو یا اسمشو بفرستی.",
         "found_header": "🎵 آهنگ پیدا شد",
-        "not_found": "نتونستم آهنگشو تشخیص بدم 😅 یه تیکه واضح‌تر یا اسمشو بفرست!",
+        "not_found": "نتونستم آهنگ رو پیدا کنم. بعداً دوباره تلاش کن.",
         "lyrics_btn": "📝 متن آهنگ",
         "similar_btn": "🎧 آهنگ‌های مشابه",
-        "lyrics_not_found": "متن این آهنگ رو نتونستم پیدا کنم 😅",
-        "similar_not_found": "فعلاً آهنگ مشابهی براش پیدا نشد 😅",
+        "lyrics_not_found": "نتونستم متن این آهنگ رو پیدا کنم. بعداً دوباره تلاش کن.",
+        "similar_not_found": "نتونستم آهنگ مشابهی پیدا کنم. بعداً دوباره تلاش کن.",
         "sim_dl_btn": "⬇️ دانلود",
         "sim_next_btn": "⏭ بعدی",
         "sim_end": "به آخر لیست رسیدی 🎧",
         "translate_btn": "🌐 ترجمه به فارسی",
         "orig_btn": "📄 متن اصلی",
-        "translate_failed": "الان نتونستم ترجمه‌اش کنم 😅",
-        "liked_empty": "هنوز آهنگی رو لایک نکردی 🤍 زیر هر آهنگ روی قلب بزن تا اینجا ذخیره بشه!",
+        "translate_failed": "نتونستم ترجمه‌اش کنم. بعداً دوباره تلاش کن.",
+        "liked_empty": "هنوز آهنگی لایک نکردی. زیر هر آهنگ روی قلب بزن.",
         "liked_header": "❤️ آهنگ‌های من",
         "liked_added": "به آهنگ‌های من اضافه شد ❤️",
         "liked_removed": "از آهنگ‌های من حذف شد 🤍",
-        "too_big": "فایلش از ۵۰ مگ بزرگ‌تره و تلگرام اجازه نمی‌ده بات بفرسته 😅",
-        "dl_failed": "نتونستم این لینک رو دانلود کنم—یا پیج پرایوته یا سایت اجازه نداده.",
-        "video_no_song": "آهنگی توی این ویدیو شناسایی نشد.",
-        "song_dl_failed": "آهنگش رو شناختم ولی الان نتونستم نسخه کاملش رو بگیرم 😅",
-        "error": "یه لحظه هنگ کردم، دوباره بفرست!",
+        "too_big": "حجم فایل بیشتر از ۵۰ مگه و تلگرام اجازه ارسال نمیده.",
+        "dl_failed": "نتونستم این لینک رو دانلود کنم. بعداً دوباره تلاش کن.",
+        "video_no_song": "آهنگی توی این ویدیو پیدا نشد.",
+        "song_dl_failed": "نتونستم فایل کامل این آهنگ رو پیدا کنم. بعداً دوباره تلاش کن.",
+        "error": "نتونستم انجامش بدم. بعداً دوباره تلاش کن.",
     },
     "en": {
         "button": "🇬🇧 English",
@@ -370,31 +370,18 @@ def t(user_id: int | None, key: str) -> str:
 
 
 def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
-    lang = get_lang(user_id)
-    rec_label = {
-        "fa": "🎯 پیشنهاد برای تو",
-        "en": "🎯 For You",
-        "ru": "🎯 Для тебя",
-        "tr": "🎯 Senin İçin",
-        "ar": "🎯 لك",
-        "de": "🎯 Für dich",
-    }.get(lang, "🎯 For You")
-    liked_label = {
-        "fa": "❤️ آهنگ‌های من",
-        "en": "❤️ My Songs",
-        "ru": "❤️ Мои треки",
-        "tr": "❤️ Şarkılarım",
-        "ar": "❤️ أغانيّ",
-        "de": "❤️ Meine Songs",
-    }.get(lang, "❤️ My Songs")
+    row = [KeyboardButton("🎯"), KeyboardButton("❤️")]
+    if user_id == OWNER_ID:
+        row.append(KeyboardButton("🛠"))
     return ReplyKeyboardMarkup(
-        [[KeyboardButton(rec_label), KeyboardButton(liked_label)]],
+        [row],
         resize_keyboard=True,
         is_persistent=True,
     )
 
 
 FORYOU_BUTTON_TEXTS = {
+    "🎯",
     "🎯 پیشنهاد برای تو",
     "🎯 For You",
     "🎯 Для тебя",
@@ -403,12 +390,18 @@ FORYOU_BUTTON_TEXTS = {
     "🎯 Für dich",
 }
 LIKED_BUTTON_TEXTS = {
+    "❤️",
     "❤️ آهنگ‌های من",
     "❤️ My Songs",
     "❤️ Мои треки",
     "❤️ Şarkılarım",
     "❤️ أغانيّ",
     "❤️ Meine Songs",
+}
+ADMIN_BUTTON_TEXTS = {
+    "🛠",
+    "ادمین",
+    "پنل ادمین",
 }
 
 
@@ -675,12 +668,28 @@ def _try_ytdlp_search(
     min_dur: int = 90,
     extra_opts: dict | None = None,
 ) -> dict | None:
-    ydl_opts = {
+    search_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "geo_bypass": True,
+        "ignoreerrors": True,
+        "extract_flat": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        },
+    }
+    dl_opts = {
         "outtmpl": os.path.join(out_dir, "song_%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "geo_bypass": True,
+        "ignoreerrors": False,
         "format": "bestaudio/best",
         "max_filesize": MAX_FILE_BYTES,
         "socket_timeout": 20,
@@ -700,43 +709,63 @@ def _try_ytdlp_search(
         ],
     }
     if extra_opts:
-        ydl_opts.update(extra_opts)
+        search_opts.update(extra_opts)
+        dl_opts.update(extra_opts)
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(search_expr, download=False)
-            entries = (result or {}).get("entries") or []
-            if not entries and result:
-                entries = [result]
+        with yt_dlp.YoutubeDL(search_opts) as sydl:
+            result = sydl.extract_info(search_expr, download=False)
+        entries = [e for e in ((result or {}).get("entries") or []) if isinstance(e, dict)]
+        if not entries and isinstance(result, dict):
+            entries = [result]
 
-            scored = []
-            for info in entries:
-                if not info:
-                    continue
-                s = _score_candidate(info, query, min_dur=min_dur)
-                if s is not None:
-                    scored.append((s, info))
-            scored.sort(key=lambda x: x[0], reverse=True)
+        # Score & rank flat entries first (NEVER crashes on a single DRM track!)
+        scored = []
+        for info in entries:
+            title = (info.get("title") or "").strip()
+            url = info.get("url") or info.get("webpage_url")
+            if not url or not title:
+                continue
+            # If duration is missing in flat metadata, allow it to be checked on download
+            dur = float(info.get("duration") or 0)
+            if dur > 0 and (dur < min_dur or dur > 600):
+                continue
+            low = title.lower()
+            q_low = query.lower()
+            if any(bad in low and bad not in q_low for bad in UNWANTED_TITLE_WORDS):
+                continue
+            if ("cover" in low and "cover" not in q_low) or ("remix" in low and "remix" not in q_low):
+                continue
+            score = 0
+            if 120 <= dur <= 320:
+                score += 30
+            elif 90 <= dur <= 420:
+                score += 15
+            q_tokens = [w for w in re.split(r"\W+", q_low) if len(w) >= 2]
+            score += sum(1 for w in q_tokens if w in low) * 15
+            if "official" in low or "original" in low or "audio" in low:
+                score += 8
+            scored.append((score, info, url))
+        scored.sort(key=lambda x: x[0], reverse=True)
 
-            for _score, info in scored[:4]:
-                webpage = info.get("webpage_url") or info.get("url")
-                if not webpage:
-                    continue
+        with yt_dlp.YoutubeDL(dl_opts) as dydl:
+            for _score, info, webpage in scored[:8]:
                 try:
-                    dl_info = ydl.extract_info(webpage, download=True)
-                    filepath = str(Path(ydl.prepare_filename(dl_info)).with_suffix(".mp3"))
+                    dl_info = dydl.extract_info(webpage, download=True)
+                    if not dl_info:
+                        continue
+                    filepath = str(Path(dydl.prepare_filename(dl_info)).with_suffix(".mp3"))
                     if not os.path.exists(filepath):
                         continue
                     fsize = os.path.getsize(filepath)
                     actual_dur = float(dl_info.get("duration") or info.get("duration") or 0)
-                    # Guard against SoundCloud Go+ 30s preview files misreported with full duration!
-                    # At 192 kbps, 60s MP3 ≈ 1.44 MB; 30s preview ≈ 0.72 MB.
-                    if fsize < 950_000:
+                    # Reject SoundCloud Go+ 30s previews (~464-720 KB) or short clips
+                    if fsize < 950_000 or (0 < actual_dur < min_dur):
                         logger.info(
-                            "Skipping short/preview download (%d bytes, %.0fs): %s",
+                            "Skipping short/preview (%d bytes, %.0fs): %s",
                             fsize,
                             actual_dur,
-                            info.get("title"),
+                            dl_info.get("title") or info.get("title"),
                         )
                         try:
                             os.remove(filepath)
@@ -750,7 +779,11 @@ def _try_ytdlp_search(
                         "duration": actual_dur,
                     }
                 except Exception as item_exc:
-                    logger.debug("Candidate failed (%s): %s", webpage, item_exc)
+                    logger.info(
+                        "Skipping candidate (%s): %s",
+                        info.get("title") or webpage,
+                        str(item_exc)[:160],
+                    )
                     continue
     except Exception as exc:
         logger.warning("Audio search failed for '%s': %s", search_expr, exc)
@@ -1959,6 +1992,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     # Persistent bottom keyboard buttons
+    if text in ADMIN_BUTTON_TEXTS and user_id == OWNER_ID:
+        await cmd_admin(update, context)
+        return
     if text in FORYOU_BUTTON_TEXTS:
         await cmd_foryou(update, context)
         return
