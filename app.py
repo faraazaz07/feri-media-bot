@@ -17,11 +17,14 @@ Features:
 """
 
 import asyncio
+import hashlib
+import hmac
 import html
 import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -81,6 +84,17 @@ STATE_SYNC_KEY = os.environ.get("STATE_SYNC_KEY", "").strip()
 _SYNC_LOCK = threading.Lock()
 _SYNC_TIMER: threading.Timer | None = None
 BOT_START_TIME = time.time()
+
+# Instagram DM ↔ Telegram linking (persisted in Cloudflare KV)
+IG_PAGE_USERNAME = os.environ.get("IG_PAGE_USERNAME", "mytyler_music").strip().lstrip("@")
+IG_PAGE_ACCESS_TOKEN = os.environ.get("IG_PAGE_ACCESS_TOKEN", "").strip()
+IG_VERIFY_TOKEN = os.environ.get("IG_VERIFY_TOKEN", "tyler_ig_verify").strip()
+IG_APP_SECRET = os.environ.get("IG_APP_SECRET", "").strip()
+IG_LINKS: dict[str, int] = {}  # ig_sender_id -> tg_user_id
+IG_LINK_CODES: dict[str, dict] = {}  # 6-digit code -> {"tg_id": int, "ts": int}
+IG_CODE_TTL_SECONDS = 900  # 15 minutes
+IG_CODE_REGEX = re.compile(r"\b(\d{6})\b")
+_TG_BOT_APP = None  # set in main() so /ig-webhook can send directly to Telegram
 
 MAX_FILE_BYTES = 48 * 1024 * 1024
 URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -177,6 +191,13 @@ def _apply_state_dict(data: dict) -> None:
         for k, v in list(data["file_id_cache"].items())[-500:]:
             if isinstance(v, str) and v:
                 FILE_ID_CACHE[str(k)] = v
+    if isinstance(data.get("ig_links"), dict):
+        for ig_id, tg_id in data["ig_links"].items():
+            try:
+                if ig_id and tg_id:
+                    IG_LINKS[str(ig_id)] = int(tg_id)
+            except Exception:
+                pass
     if isinstance(data.get("config"), dict):
         BOT_CONFIG.update(data["config"])
 
@@ -254,6 +275,7 @@ def save_state() -> None:
             "liked_tracks": {str(k): v[:50] for k, v in LIKED_TRACKS.items()},
             "group_song_links": dict(list(GROUP_SONG_LINKS.items())[-500:]),
             "file_id_cache": dict(list(FILE_ID_CACHE.items())[-500:]),
+            "ig_links": dict(list(IG_LINKS.items())[-2000:]),
             "config": BOT_CONFIG,
         }
         tmp = STATE_FILE + ".tmp"
@@ -2008,6 +2030,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    if data.startswith("ig:"):
+        await query.answer()
+        sub = data.split(":", 1)[1]
+        if sub == "unlink" and user_id:
+            removed = [k for k, v in IG_LINKS.items() if v == user_id]
+            for k in removed:
+                IG_LINKS.pop(k, None)
+            save_state()
+            await query.edit_message_text(
+                "🔌 اتصال اینستاگرام قطع شد.\nهر وقت خواستی دوباره وصل شی بزن /ig"
+            )
+            return
+        if sub == "newcode" and user_id:
+            await _send_ig_link_card(query.message, user_id, edit=True)
+            return
+        return
+
     if data.startswith("adm:"):
         if user_id != OWNER_ID:
             await query.answer()
@@ -2762,17 +2801,338 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(t(user_id, "error"))
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Instagram DM ↔ Telegram Linking (/ig & Meta Messaging Webhook)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _generate_ig_code(tg_user_id: int) -> str:
+    now = int(time.time())
+    # Prune expired codes
+    expired = [c for c, v in IG_LINK_CODES.items() if now - int(v.get("ts", 0)) > IG_CODE_TTL_SECONDS]
+    for c in expired:
+        IG_LINK_CODES.pop(c, None)
+    # Remove any old code belonging to this same user
+    for c in [c for c, v in IG_LINK_CODES.items() if v.get("tg_id") == tg_user_id]:
+        IG_LINK_CODES.pop(c, None)
+    for _ in range(20):
+        code = f"{secrets.randbelow(900000) + 100000}"
+        if code not in IG_LINK_CODES:
+            IG_LINK_CODES[code] = {"tg_id": tg_user_id, "ts": now}
+            return code
+    code = f"{secrets.randbelow(900000) + 100000}"
+    IG_LINK_CODES[code] = {"tg_id": tg_user_id, "ts": now}
+    return code
+
+
+def _find_ig_for_tg(tg_user_id: int) -> str | None:
+    for ig_id, tid in IG_LINKS.items():
+        if tid == tg_user_id:
+            return ig_id
+    return None
+
+
+async def _send_ig_link_card(target_msg, user_id: int, edit: bool = False) -> None:
+    code = _generate_ig_code(user_id)
+    ig_url = f"https://ig.me/m/{IG_PAGE_USERNAME}"
+    linked_ig = _find_ig_for_tg(user_id)
+    if linked_ig:
+        text = (
+            f"📸 <b>اتصال اینستاگرام فعاله ✅</b>\n\n"
+            f"هر ریلز یا پستی که توی دایرکت <b>@{IG_PAGE_USERNAME}</b> بفرستی، همون‌جا اینجا برات دانلود و با آهنگش ارسال میشه.\n\n"
+            f"اگه می‌خوای پیج دیگه‌ای رو وصل کنی، این کد جدید رو براش دایرکت کن:\n"
+            f"<code>{code}</code>\n"
+            f"⏳ اعتبار: ۱۵ دقیقه"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(f"📩 دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
+                [InlineKeyboardButton("🔌 قطع اتصال", callback_data="ig:unlink")],
+            ]
+        )
+    else:
+        text = (
+            f"📸 <b>اتصال به اینستاگرام (@{IG_PAGE_USERNAME})</b>\n\n"
+            f"۱. روی دکمه پایین بزن و وارد دایرکت پیج شو.\n"
+            f"۲. این کد ۶ رقمی رو براش بفرست:\n\n"
+            f"<code>{code}</code>\n\n"
+            f"⏳ اعتبار کد: ۱۵ دقیقه\n"
+            f"بعد از وصل شدن، هر ریلز یا پستی رو دایرکت کنی، ویدیو و آهنگ کاملش مستقیم میاد اینجا!"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(f"📩 باز کردن دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
+                [InlineKeyboardButton("🔄 کد جدید", callback_data="ig:newcode")],
+            ]
+        )
+    if edit:
+        await target_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    else:
+        await target_msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_ig(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    user_id = update.effective_user.id if update.effective_user else None
+    if not msg or not user_id:
+        return
+    track_user(update)
+    if not await is_user_joined(context.bot, user_id, msg.chat.type):
+        await send_force_join_prompt(msg, user_id)
+        return
+    await _send_ig_link_card(msg, user_id, edit=False)
+
+
+async def _reply_ig_dm(ig_sender_id: str, text: str) -> None:
+    """Send a short text reply back to the user on Instagram DM via Meta Graph API."""
+    if not IG_PAGE_ACCESS_TOKEN or not ig_sender_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.post(
+                "https://graph.facebook.com/v21.0/me/messages",
+                params={"access_token": IG_PAGE_ACCESS_TOKEN},
+                json={
+                    "recipient": {"id": ig_sender_id},
+                    "message": {"text": text[:900]},
+                },
+            )
+            if r.status_code >= 400:
+                logger.warning("IG DM reply failed (%d): %s", r.status_code, r.text[:200])
+    except Exception as exc:
+        logger.warning("IG DM reply exception: %s", exc)
+
+
+async def _download_direct_cdn_video(url: str, out_path: str) -> bool:
+    """Try direct download of Meta CDN video URLs from Instagram webhook attachments."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            async with client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    return False
+                ct = (resp.headers.get("content-type") or "").lower()
+                if "text/html" in ct:
+                    return False
+                total = 0
+                with open(out_path, "wb") as f:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        total += len(chunk)
+                        if total > MAX_FILE_BYTES:
+                            return False
+                        f.write(chunk)
+                return total > 20_000
+    except Exception as exc:
+        logger.warning("Direct IG CDN download failed: %s", exc)
+        return False
+
+
+async def deliver_ig_media_to_telegram(tg_id: int, ig_sender_id: str, media_url: str, fallback_url: str = "") -> None:
+    """Download an Instagram Reel/video sent via DM and deliver video + song to Telegram."""
+    if _TG_BOT_APP is None:
+        return
+    bot = _TG_BOT_APP.bot
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            loop = asyncio.get_running_loop()
+            direct_path = os.path.join(tmpdir, "ig_dm.mp4")
+            media_path = ""
+            if media_url and await _download_direct_cdn_video(media_url, direct_path):
+                media_path = direct_path
+            else:
+                target = fallback_url or media_url
+                if not target:
+                    return
+                info = await loop.run_in_executor(None, download_media_sync, target, tmpdir, False)
+                media_path = info.get("path", "")
+
+            if not media_path or not os.path.exists(media_path):
+                raise FileNotFoundError("IG media download missing")
+            if os.path.getsize(media_path) > MAX_FILE_BYTES:
+                await bot.send_message(chat_id=tg_id, text=t(tg_id, "too_big"))
+                await _reply_ig_dm(ig_sender_id, "حجم ویدیو خیلی زیاده (بیشتر از ۴۸ مگابایت).")
+                return
+
+            await bot.send_chat_action(chat_id=tg_id, action=ChatAction.UPLOAD_VIDEO)
+            with open(media_path, "rb") as vf:
+                sent_v = await bot.send_video(
+                    chat_id=tg_id,
+                    video=vf,
+                    caption=f"📸 از دایرکت اینستاگرام\n\n🎧 {BOT_TAG_HTML}",
+                    parse_mode=ParseMode.HTML,
+                    supports_streaming=True,
+                )
+            if sent_v:
+                remember_msg(sent_v.chat_id, sent_v.message_id, {"type": "video", "title": "IG DM"})
+
+            track = await identify_song_multi_window(media_path, tmpdir)
+            if track and track.get("title"):
+                await bot.send_chat_action(chat_id=tg_id, action=ChatAction.UPLOAD_VOICE)
+                tid = cache_track(track)
+                tk = _track_key(track)
+                cached_fid = FILE_ID_CACHE.get(tk)
+                title = html.escape(track.get("title", ""))
+                artist = html.escape(track.get("artist", ""))
+                caption = f"<b>{artist}</b> — {title}\n\n🎧 {BOT_TAG_HTML}"
+                kb = song_buttons(tg_id, tid, track=track)
+                sent_a = None
+                if cached_fid:
+                    try:
+                        sent_a = await bot.send_audio(
+                            chat_id=tg_id,
+                            audio=cached_fid,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=kb,
+                        )
+                    except Exception:
+                        FILE_ID_CACHE.pop(tk, None)
+                if not sent_a:
+                    audio_path = await loop.run_in_executor(None, download_track_audio, track, tmpdir)
+                    if audio_path and audio_path != f"tg_fid:{cached_fid}" and os.path.exists(audio_path):
+                        with open(audio_path, "rb") as af:
+                            sent_a = await bot.send_audio(
+                                chat_id=tg_id,
+                                audio=af,
+                                title=track.get("title", "")[:64],
+                                performer=track.get("artist", "")[:64],
+                                caption=caption,
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=kb,
+                            )
+                        if sent_a and sent_a.audio and sent_a.audio.file_id:
+                            FILE_ID_CACHE[tk] = sent_a.audio.file_id
+                            save_state()
+                if sent_a:
+                    remember_msg(sent_a.chat_id, sent_a.message_id, {"type": "song", **track})
+                    record_history(tg_id, track)
+
+            await _reply_ig_dm(ig_sender_id, "✅ ارسال شد تو تلگرامت! برو چک کن 🎧")
+        except Exception as exc:
+            logger.exception("IG DM media delivery failed: %s", exc)
+            await _reply_ig_dm(ig_sender_id, "نتونستم این ویدیو رو دانلود کنم. دوباره تلاش کن یا لینکشو تو تلگرام بفرست.")
+
+
+async def ig_webhook_verify(request: web.Request) -> web.Response:
+    mode = request.query.get("hub.mode", "")
+    token = request.query.get("hub.verify_token", "")
+    challenge = request.query.get("hub.challenge", "")
+    if mode == "subscribe" and token and hmac.compare_digest(token, IG_VERIFY_TOKEN):
+        logger.info("Instagram webhook verified successfully.")
+        return web.Response(text=challenge, status=200)
+    return web.Response(text="Forbidden", status=403)
+
+
+async def ig_webhook_event(request: web.Request) -> web.Response:
+    raw = await request.read()
+    if IG_APP_SECRET:
+        sig_header = request.headers.get("X-Hub-Signature-256", "")
+        expected = "sha256=" + hmac.new(IG_APP_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig_header, expected):
+            logger.warning("IG webhook invalid signature rejected.")
+            return web.Response(text="Invalid signature", status=403)
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return web.Response(text="Bad JSON", status=400)
+
+    if payload.get("object") not in ("instagram", "page"):
+        return web.Response(text="IGNORED", status=200)
+
+    for entry in payload.get("entry", []):
+        for event in entry.get("messaging", []):
+            msg_obj = event.get("message") or {}
+            if msg_obj.get("is_echo"):
+                continue
+            ig_sender_id = str((event.get("sender") or {}).get("id") or "")
+            if not ig_sender_id:
+                continue
+            text = (msg_obj.get("text") or "").strip()
+            attachments = msg_obj.get("attachments") or []
+
+            # 1) Check for 6-digit linking code
+            m_code = IG_CODE_REGEX.search(text)
+            if m_code and m_code.group(1) in IG_LINK_CODES:
+                code = m_code.group(1)
+                entry_info = IG_LINK_CODES.pop(code, None)
+                now = int(time.time())
+                if entry_info and now - int(entry_info.get("ts", 0)) <= IG_CODE_TTL_SECONDS:
+                    tg_id = int(entry_info["tg_id"])
+                    IG_LINKS[ig_sender_id] = tg_id
+                    save_state()
+                    asyncio.create_task(
+                        _reply_ig_dm(
+                            ig_sender_id,
+                            "✅ اکانت تلگرامت وصل شد! از این به بعد هر ریلز یا پستی رو اینجا برام بفرستی، ویدیو و آهنگشو می‌فرستم تو تلگرامت 🎧",
+                        )
+                    )
+                    if _TG_BOT_APP is not None:
+                        asyncio.create_task(
+                            _TG_BOT_APP.bot.send_message(
+                                chat_id=tg_id,
+                                text=(
+                                    f"✅ <b>اینستاگرامت با موفقیت وصل شد!</b>\n\n"
+                                    f"الان هر ریلز یا پستی رو توی دایرکت <b>@{IG_PAGE_USERNAME}</b> بفرستی، "
+                                    f"ویدیو و آهنگ کاملش مستقیم میاد همین‌جا 🎧"
+                                ),
+                                parse_mode=ParseMode.HTML,
+                            )
+                        )
+                    continue
+
+            # 2) Check for media attachment or IG/YouTube link
+            media_url = ""
+            fallback_url = ""
+            for att in attachments:
+                atype = (att.get("type") or "").lower()
+                apayload = att.get("payload") or {}
+                aurl = (apayload.get("url") or "").strip()
+                if aurl and atype in ("ig_reel", "video", "share", "reel", "media_share", "audio"):
+                    media_url = aurl
+                    break
+            m_url = URL_REGEX.search(text)
+            if m_url:
+                cand = m_url.group(0).rstrip(".,);!")
+                if MEDIA_DOMAIN_REGEX.search(cand):
+                    fallback_url = cand
+
+            if media_url or fallback_url:
+                tg_id = IG_LINKS.get(ig_sender_id)
+                if not tg_id:
+                    asyncio.create_task(
+                        _reply_ig_dm(
+                            ig_sender_id,
+                            f"اول باید تلگرامت رو وصل کنی! توی تلگرام برو تو @{BOT_USERNAME} و دستور /ig رو بزن تا کد ۶ رقمی بگیری.",
+                        )
+                    )
+                else:
+                    asyncio.create_task(
+                        deliver_ig_media_to_telegram(tg_id, ig_sender_id, media_url, fallback_url)
+                    )
+            elif text and ig_sender_id not in IG_LINKS:
+                asyncio.create_task(
+                    _reply_ig_dm(
+                        ig_sender_id,
+                        f"سلام! برای وصل کردن تلگرامت برو توی @{BOT_USERNAME} و /ig رو بزن، بعد کد ۶ رقمی رو اینجا بفرست 🎧",
+                    )
+                )
+
+    return web.Response(text="EVENT_RECEIVED", status=200)
+
+
 async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text=f"{BOT_DISPLAY_NAME} is running.")
 
 
 async def main() -> None:
+    global _TG_BOT_APP
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
 
     load_state()
     web_app = web.Application()
     web_app.router.add_get("/", health_handler)
+    web_app.router.add_get("/ig-webhook", ig_webhook_verify)
+    web_app.router.add_post("/ig-webhook", ig_webhook_event)
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
@@ -2787,11 +3147,14 @@ async def main() -> None:
         .pool_timeout(20.0)
         .build()
     )
+    _TG_BOT_APP = bot_app
     bot_app.add_handler(CommandHandler("start", cmd_start))
     bot_app.add_handler(CommandHandler("search", cmd_search))
     bot_app.add_handler(CommandHandler("lang", cmd_lang))
     bot_app.add_handler(CommandHandler("liked", cmd_liked))
     bot_app.add_handler(CommandHandler("foryou", cmd_foryou))
+    bot_app.add_handler(CommandHandler("ig", cmd_ig))
+    bot_app.add_handler(CommandHandler("connect", cmd_ig))
     bot_app.add_handler(CommandHandler("admin", cmd_admin))
     bot_app.add_handler(CallbackQueryHandler(on_callback))
     bot_app.add_handler(
