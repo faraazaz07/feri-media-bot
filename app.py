@@ -950,6 +950,13 @@ async def send_song_package(
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    user_id = update.effective_user.id if update.effective_user else None
+    if user_id and user_id in USER_LANG:
+        await update.message.reply_text(
+            f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n{t(user_id, 'welcome')}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
     await update.message.reply_text(
         f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n"
         "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
@@ -959,7 +966,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await cmd_start(update, context)
+    if not update.message:
+        return
+    await update.message.reply_text(
+        f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n"
+        "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=language_markup(),
+    )
 
 
 async def cmd_liked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
