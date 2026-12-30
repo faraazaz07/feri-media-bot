@@ -1049,7 +1049,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         track = items[idx]
         await context.bot.send_chat_action(
-            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_AUDIO
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
@@ -1206,7 +1206,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         track = session["tracks"][idx]
         await context.bot.send_chat_action(
-            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_AUDIO
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
@@ -1243,7 +1243,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     audio_only = bool(AUDIO_ONLY_DOMAIN_REGEX.search(url))
     await context.bot.send_chat_action(
         chat_id=msg.chat_id,
-        action=ChatAction.UPLOAD_AUDIO if audio_only else ChatAction.UPLOAD_VIDEO,
+        action=ChatAction.UPLOAD_VOICE if audio_only else ChatAction.UPLOAD_VIDEO,
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1290,7 +1290,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 full_audio_path = media_path if audio_only else None
                 if not full_audio_path:
                     await context.bot.send_chat_action(
-                        chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO
+                        chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
                     )
                     q_str = f"{track.get('artist', '')} {track['title']}".strip()
                     dl_song = await loop.run_in_executor(
@@ -1329,7 +1329,7 @@ async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TY
     if not tg_obj:
         return
 
-    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO)
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE)
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             tg_file = await context.bot.get_file(tg_obj.file_id)
@@ -1417,7 +1417,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             # Download replied media & run multi-window Shazam
             tg_obj = rep.audio or rep.voice or rep.video
             await context.bot.send_chat_action(
-                chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO
+                chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
             )
             with tempfile.TemporaryDirectory() as tmpdir:
                 try:
