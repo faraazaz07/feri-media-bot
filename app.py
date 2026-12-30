@@ -3119,6 +3119,50 @@ async def ig_webhook_event(request: web.Request) -> web.Response:
     return web.Response(text="EVENT_RECEIVED", status=200)
 
 
+PRIVACY_POLICY_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — TyLer Music</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.65; color: #1f2937; }
+    h1 { font-size: 1.8rem; margin-bottom: 0.25rem; }
+    h2 { font-size: 1.15rem; margin-top: 1.75rem; }
+    .meta { color: #6b7280; font-size: 0.9rem; margin-bottom: 2rem; }
+  </style>
+</head>
+<body>
+  <h1>Privacy Policy — TyLer Music</h1>
+  <p class="meta">Effective date: December 31, 2026 &middot; Instagram: @mytyler_music &middot; Telegram: @tylermusicbot</p>
+
+  <h2>1. What We Collect</h2>
+  <p>When you voluntarily link your Instagram account to our Telegram bot (@tylermusicbot) using a one-time 6-digit code, we store only the mapping between your Instagram-scoped sender ID and your Telegram user ID so we can forward requested media links to your Telegram chat.</p>
+
+  <h2>2. How We Use Information</h2>
+  <ul>
+    <li>Verify the one-time linking code you send to @mytyler_music via Direct Message.</li>
+    <li>Process media links or reels you explicitly share with @mytyler_music and send the resulting video/audio to your linked Telegram account.</li>
+    <li>Maintain basic bot preferences (language, saved likes, and link status).</li>
+  </ul>
+
+  <h2>3. Data Sharing &amp; Storage</h2>
+  <p>We do not sell, rent, or trade your personal data. Data is stored solely to operate the bot and is never shared with third-party advertisers.</p>
+
+  <h2>4. Data Deletion</h2>
+  <p>You can unlink your Instagram account and remove your stored link at any time by sending <code>/ig</code> to @tylermusicbot in Telegram and tapping <strong>Disconnect / قطع اتصال</strong>. For any additional deletion request, contact us at <a href="mailto:faraaz.az07@gmail.com">faraaz.az07@gmail.com</a>.</p>
+
+  <h2>5. Contact</h2>
+  <p>Questions about this policy can be sent to <a href="mailto:faraaz.az07@gmail.com">faraaz.az07@gmail.com</a>.</p>
+</body>
+</html>
+"""
+
+
+async def privacy_policy_handler(request: web.Request) -> web.Response:
+    return web.Response(text=PRIVACY_POLICY_HTML, content_type="text/html", charset="utf-8")
+
+
 async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text=f"{BOT_DISPLAY_NAME} is running.")
 
@@ -3131,6 +3175,7 @@ async def main() -> None:
     load_state()
     web_app = web.Application()
     web_app.router.add_get("/", health_handler)
+    web_app.router.add_get("/privacy", privacy_policy_handler)
     web_app.router.add_get("/ig-webhook", ig_webhook_verify)
     web_app.router.add_post("/ig-webhook", ig_webhook_event)
     runner = web.AppRunner(web_app)
