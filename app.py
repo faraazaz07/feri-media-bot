@@ -85,11 +85,15 @@ SONG_INTENT_REGEX = re.compile(
     re.IGNORECASE,
 )
 WAKE_WORD_REGEX = re.compile(
-    r"^\s*(?:تایلر|تایار|tyler)\b[\s,:،؛!.\-]*(.*)$",
+    r"(?:^|[\s,:،؛!.\-])(?:تایلر+|تایار+|tyler+|@tylermusicbot)(?:$|[\s,:،؛!.\-\u200c]+)(.*)$",
     re.IGNORECASE | re.DOTALL,
 )
+SUGGEST_INTENT_REGEX = re.compile(
+    r"(پیشنهاد|معرفی|یه\s*آهنگ\s*خوب|یه\s*اهنگ\s*خوب|suggest|recommend)",
+    re.IGNORECASE,
+)
 WAKE_FILLER_REGEX = re.compile(
-    r"(?:آهنگ|اهنگ|موزیک|موزيك|ترک|song|track|music|رو|را|برام|واسم|لطفا|لطفاً|بفرست|بده|پیدا\s*کن|پخش\s*کن|دانلود\s*کن|بذار|بیار|send|play|find|download)",
+    r"(?:آهنگ|اهنگ|موزیک|موزيك|ترک|song|track|music|رو|را|برام|واسم|لطفا|لطفاً|بفرست|بده|پیدا\s*کن|پخش\s*کن|دانلود\s*کن|بذار|بیار|یه|یک|send|play|find|download)",
     re.IGNORECASE,
 )
 
@@ -100,6 +104,7 @@ USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
 REC_SESSIONS: dict[int, list[dict]] = {}  # user_id -> latest recommended tracks
 SEARCH_SESSIONS: dict[str, list[dict]] = {}  # sid -> search result track dicts
 GROUP_SONG_LINKS: dict[str, dict] = {}  # key -> track dict (deep-linked from group videos, persisted in KV)
+PENDING_START_SONG: dict[int, str] = {}  # user_id -> song key waiting for force-join verification
 CHAT_GREETINGS_REGEX = re.compile(
     r"^\s*(?:سلام|سل|درود|خوبی|چطوری|چخبرا|چخبر|مرسی|ممنون|دمت\s*گرم|اوکی|باشه|حله|آره|اره|نه|چشم|خدافظ|بای|hi|hello|hey|yo|ok|okay|thanks|thank\s*you|bye|привет|как\s*дела|merhaba|selam|مرحبا|hallo)\s*[!?.،؛]*\s*$",
     re.IGNORECASE,
@@ -1524,7 +1529,10 @@ def normalize_channel(raw: str) -> str:
     return s
 
 
-async def is_user_joined(bot, user_id: int | None) -> bool:
+async def is_user_joined(bot, user_id: int | None, chat_type: str | None = None) -> bool:
+    # Never spam force-join inside group chats — enforce strictly inside private bot DM!
+    if chat_type in ("group", "supergroup"):
+        return True
     if not user_id or user_id == OWNER_ID:
         return True
     if not BOT_CONFIG.get("force_join_enabled", False):
@@ -1613,7 +1621,7 @@ async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     track_user(update, inc_request=True)
     user_id = update.effective_user.id
-    if not await is_user_joined(context.bot, user_id):
+    if not await is_user_joined(context.bot, user_id, msg.chat.type):
         await send_force_join_prompt(msg)
         return
     lang = get_lang(user_id)
@@ -1780,7 +1788,7 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     track_user(update, inc_request=True)
     user_id = update.effective_user.id if update.effective_user else None
-    if not await is_user_joined(context.bot, user_id):
+    if not await is_user_joined(context.bot, user_id, msg.chat.type):
         await send_force_join_prompt(msg)
         return
     q = " ".join(context.args).strip()
@@ -1793,36 +1801,49 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await msg.reply_text(t(user_id, "not_found"))
 
 
+async def _deliver_group_song_deeplink(msg, user_id: int | None, context: ContextTypes.DEFAULT_TYPE, skey: str) -> None:
+    track = GROUP_SONG_LINKS.get(skey)
+    if not track:
+        logger.warning("Deep-link song key not found: %s (known: %d)", skey, len(GROUP_SONG_LINKS))
+        await msg.reply_text(t(user_id, "not_found"))
+        return
+    logger.info("Delivering deep-link song key=%s title=%s", skey, track.get("title", ""))
+    track_user_id_req = user_id
+    if track_user_id_req and track_user_id_req in USERS_DB:
+        USERS_DB[track_user_id_req]["requests"] = int(USERS_DB[track_user_id_req].get("requests", 0)) + 1
+        save_state()
+    await context.bot.send_chat_action(
+        chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
+    )
+    async with hourglass(msg):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                audio_path = await download_track_audio(track, tmpdir)
+                if audio_path:
+                    await send_song_package(msg, user_id, track, audio_path)
+                else:
+                    await msg.reply_text(t(user_id, "song_dl_failed"))
+            except Exception as exc:
+                logger.exception("Deep-link song download failed: %s", exc)
+                await msg.reply_text(t(user_id, "song_dl_failed"))
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
-    if not await is_user_joined(context.bot, user_id):
+    pending_skey = None
+    if context.args and context.args[0].startswith("song_"):
+        pending_skey = context.args[0][5:].strip()
+    if not await is_user_joined(context.bot, user_id, update.message.chat.type):
+        if pending_skey and user_id:
+            PENDING_START_SONG[user_id] = pending_skey
         await send_force_join_prompt(update.message)
         return
     # Handle deep-link from a group video button: ?start=song_<key>
-    if context.args and context.args[0].startswith("song_"):
-        skey = context.args[0][5:].strip()
-        track = GROUP_SONG_LINKS.get(skey)
-        if track:
-            track_user(update, inc_request=True)
-            await context.bot.send_chat_action(
-                chat_id=update.message.chat_id, action=ChatAction.UPLOAD_VOICE
-            )
-            async with hourglass(update.message):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    try:
-                        audio_path = await download_track_audio(track, tmpdir)
-                        if audio_path:
-                            await send_song_package(update.message, user_id, track, audio_path)
-                        else:
-                            await update.message.reply_text(t(user_id, "song_dl_failed"))
-                    except Exception as exc:
-                        logger.exception("Deep-link song download failed: %s", exc)
-                        await update.message.reply_text(t(user_id, "song_dl_failed"))
-            return
-        await update.message.reply_text(t(user_id, "not_found"))
+    if pending_skey:
+        await _deliver_group_song_deeplink(update.message, user_id, context, pending_skey)
         return
     if user_id and user_id in USER_LANG:
         await update.message.reply_text(
@@ -1844,7 +1865,7 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
-    if not await is_user_joined(context.bot, user_id):
+    if not await is_user_joined(context.bot, user_id, update.message.chat.type):
         await send_force_join_prompt(update.message)
         return
     await update.message.reply_text(
@@ -1860,7 +1881,7 @@ async def cmd_liked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
-    if not await is_user_joined(context.bot, user_id):
+    if not await is_user_joined(context.bot, user_id, update.message.chat.type):
         await send_force_join_prompt(update.message)
         return
     items = LIKED_TRACKS.get(user_id or 0, [])
@@ -1894,6 +1915,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data == "fj:check":
         if await is_user_joined(context.bot, user_id):
             await query.answer("✅ عضویت تایید شد!")
+            # If this user arrived from a group video deep-link button, deliver that song right away!
+            pending_skey = PENDING_START_SONG.pop(user_id, None) if user_id else None
+            if pending_skey and query.message:
+                await query.edit_message_text(f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n✅ عضویت تایید شد!", parse_mode=ParseMode.HTML)
+                await _deliver_group_song_deeplink(query.message, user_id, context, pending_skey)
+                return
             if user_id and user_id in USER_LANG:
                 await query.edit_message_text(
                     f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
@@ -1911,8 +1938,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.answer("❌ هنوز توی کانال عضو نشدی!", show_alert=True)
         return
 
-    # Strictly enforce force-join on EVERY non-admin button callback too
-    if not data.startswith("adm:") and not await is_user_joined(context.bot, user_id):
+    # Strictly enforce force-join on EVERY non-admin button callback in private chat only
+    cb_chat_type = query.message.chat.type if query.message else None
+    if not data.startswith("adm:") and not await is_user_joined(context.bot, user_id, cb_chat_type):
         await query.answer("❌ اول توی کانال عضو شو!", show_alert=True)
         if query.message:
             await send_force_join_prompt(query.message)
@@ -2426,9 +2454,12 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Identify a song from a voice note, audio file, or video sent directly."""
+    """Identify a song from a voice note, audio file, or video sent directly (private chat only)."""
     msg = update.message
     if not msg:
+        return
+    # Never auto-echo songs/videos posted inside group chats unless explicitly called/replied to
+    if msg.chat.type in ("group", "supergroup"):
         return
     user_id = update.effective_user.id if update.effective_user else None
     track_user(update, inc_request=True)
@@ -2537,18 +2568,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text("🛠 ربات موقتاً در حال به‌روزرسانیه، چند دقیقه دیگه دوباره امتحان کن! 🎧")
         return
 
-    # Force-join check on all regular messages (owner bypasses)
-    if not await is_user_joined(context.bot, user_id):
+    # Force-join check on all regular messages in private chat only (never spam groups!)
+    if not await is_user_joined(context.bot, user_id, msg.chat.type):
         await send_force_join_prompt(msg)
         return
 
-    # Wake-word handling ("تایلر ..." / "تایار ..." / "tyler ...")
-    wake_match = WAKE_WORD_REGEX.match(text)
+    # Wake-word handling ("تایلر ..." / "تایار ..." / "tyler ..." / "@tylermusicbot ...")
+    wake_match = WAKE_WORD_REGEX.search(text)
     if wake_match:
         tail = (wake_match.group(1) or "").strip()
+        if not tail:
+            await msg.reply_text("جانم؟ بگو کدوم آهنگ رو می‌خوای برات بیارم 🎧")
+            return
+        # If asking for a song recommendation ("تایلر یه آهنگ پیشنهاد بده")
+        if SUGGEST_INTENT_REGEX.search(tail):
+            await cmd_foryou(update, context)
+            return
         cleaned_song = WAKE_FILLER_REGEX.sub(" ", tail)
         cleaned_song = re.sub(r"\s+", " ", cleaned_song).strip(" ؟?!.,،")
-        # If the user asked for a specific song after calling "تایلر"/"تایار", find & send it directly!
+        # If the user asked for a specific song after calling "تایلر"/"تایار", search & show glass buttons!
         has_song_cue = bool(
             re.search(r"(آهنگ|اهنگ|موزیک|موزيك|song|track|music|پخش|دانلود|بفرست|play|send)", tail, re.IGNORECASE)
         )
@@ -2558,9 +2596,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 found = await send_song_search_results(msg, user_id, cleaned_song)
             if not found:
                 await msg.reply_text(t(user_id, "not_found"))
-            return
-        if not tail:
-            await msg.reply_text("جانم؟ بگو کدوم آهنگ رو می‌خوای برات بیارم 🎧")
             return
         # If someone calls "تایلر <song name>" directly, try song catalog search first!
         if len(tail.split()) <= 6 and "?" not in tail and "؟" not in tail and not CHAT_GREETINGS_REGEX.match(tail):
