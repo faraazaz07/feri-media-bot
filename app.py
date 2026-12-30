@@ -1941,7 +1941,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.answer()
             return
         action = data.split(":", 1)[1]
-        await query.answer()
+        if action not in ("toggle_ai", "toggle_mt", "toggle_fj"):
+            await query.answer()
         back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 برگشت به پنل", callback_data="adm:home")]])
         if action == "home":
             ADMIN_STATE.pop(OWNER_ID, None)
@@ -2019,15 +2020,31 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         elif action == "toggle_ai":
             BOT_CONFIG["ai_chat"] = not BOT_CONFIG.get("ai_chat", True)
             save_state()
+            st = "روشن شد 🟢" if BOT_CONFIG["ai_chat"] else "خاموش شد 🔴"
+            await query.answer(f"چت هوشمند {st}", show_alert=True)
             await query.edit_message_reply_markup(reply_markup=admin_main_markup())
         elif action == "toggle_mt":
             BOT_CONFIG["maintenance"] = not BOT_CONFIG.get("maintenance", False)
             save_state()
+            st = "فعال شد 🟠" if BOT_CONFIG["maintenance"] else "غیرفعال شد ⚪️"
+            await query.answer(f"حالت تعمیرات {st}", show_alert=True)
             await query.edit_message_reply_markup(reply_markup=admin_main_markup())
         elif action == "toggle_fj":
             BOT_CONFIG["force_join_enabled"] = not BOT_CONFIG.get("force_join_enabled", False)
             save_state()
-            await query.edit_message_reply_markup(reply_markup=admin_main_markup())
+            st = "روشن شد 🔒" if BOT_CONFIG["force_join_enabled"] else "خاموش شد 🔓"
+            await query.answer(f"جوین اجباری {st}", show_alert=True)
+            safe_footer = html.escape(str(BOT_CONFIG.get("footer", POWERED_BY_TEXT)))
+            fj_line = "روشن 🔒" if BOT_CONFIG["force_join_enabled"] else "خاموش 🔓"
+            cur_ch = html.escape(normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw")))
+            await query.edit_message_text(
+                f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
+                f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
+                f"📣 جوین اجباری: <b>{fj_line}</b> ({cur_ch})\n"
+                f"🏷 فوتر فعلی: <code>{safe_footer}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_main_markup(),
+            )
         elif action == "set_fj":
             ADMIN_STATE[OWNER_ID] = "set_fj"
             cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو", callback_data="adm:home")]])
