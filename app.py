@@ -603,8 +603,10 @@ def song_buttons(track_id: str, user_id: int | None) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(t(user_id, "lyrics_btn"), callback_data=f"lyr:{track_id}"),
                 InlineKeyboardButton(t(user_id, "similar_btn"), callback_data=f"sim:{track_id}"),
+            ],
+            [
                 InlineKeyboardButton(heart, callback_data=f"lik:{track_id}"),
-            ]
+            ],
         ]
     )
 
