@@ -61,6 +61,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 PORT = int(os.environ.get("PORT", "7860"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "6139621283"))
 BOT_DISPLAY_NAME = "TyLer mUsiC"
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "faraz_media_bot").strip().lstrip("@")
+BOT_TAG_HTML = f'<a href="https://t.me/{BOT_USERNAME}">{BOT_DISPLAY_NAME}</a>'
 POWERED_BY_TEXT = "Powered by @txpuw"
 STATE_FILE = os.environ.get("STATE_FILE", "/tmp/tyler_music_state.json")
 BOT_START_TIME = time.time()
@@ -92,8 +94,30 @@ TRACK_CACHE: dict[str, dict] = {}
 LYRICS_CACHE: dict[str, str] = {}
 SIM_SESSIONS: dict[str, dict] = {}
 MSG_META: dict[tuple[int, int], dict] = {}  # (chat_id, message_id) -> metadata
+TEMP_MSGS: dict[int, list[int]] = {}  # chat_id -> extra message_ids to auto-delete on next message
 LIKED_TRACKS: dict[int, list[dict]] = {}  # user_id -> list of liked track dicts
 MAX_CACHE_ITEMS = 600
+
+
+def track_temp_msg(sent_msg) -> None:
+    """Remember an extra/utility bot message so it gets deleted on the next user message."""
+    if not sent_msg:
+        return
+    lst = TEMP_MSGS.setdefault(sent_msg.chat_id, [])
+    if sent_msg.message_id not in lst:
+        lst.append(sent_msg.message_id)
+    if len(lst) > 30:
+        del lst[:-30]
+
+
+async def cleanup_temp_msgs(bot, chat_id: int) -> None:
+    """Silently delete previous extra/utility messages in this chat (keeps songs & videos)."""
+    ids = TEMP_MSGS.pop(chat_id, [])
+    for mid in ids:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
 
 
 def load_state() -> None:
@@ -586,7 +610,8 @@ async def send_powered_by(msg) -> None:
     if not footer:
         return
     try:
-        await msg.reply_text(footer)
+        sent = await msg.reply_text(footer)
+        track_temp_msg(sent)
     except Exception as exc:
         logger.warning("Failed sending footer message: %s", exc)
 
@@ -1292,12 +1317,13 @@ async def send_song_package(
     record_history(user_id, track)
     markup = song_buttons(tid, user_id)
 
-    caption_lines = [f"<b>{t(user_id, 'found_header')}</b>"]
-    caption_lines.append(f"🎵 <b>{title}</b>")
+    caption_lines = [f"🎵 <b>{title}</b>"]
     if artist:
         caption_lines.append(f"🎤 {artist}")
     if track.get("album"):
         caption_lines.append(f"💿 {track['album']}")
+    caption_lines.append("")
+    caption_lines.append(f"🎧 {BOT_TAG_HTML}")
     caption = "\n".join(caption_lines)
 
     sent = None
@@ -1423,13 +1449,15 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
         return
     ADMIN_STATE.pop(OWNER_ID, None)
-    await update.message.reply_text(
+    await cleanup_temp_msgs(context.bot, update.message.chat_id)
+    sent = await update.message.reply_text(
         f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
         f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
         f"🏷 فوتر فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=admin_main_markup(),
     )
+    track_temp_msg(sent)
 
 
 async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1448,11 +1476,13 @@ async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "de": "🎯 <b>Passend zu deinem Geschmack:</b>\nTippe auf einen Song für die volle Datei 🎧",
     }.get(lang, "🎯 <b>Picked for your taste:</b>")
 
+    await cleanup_temp_msgs(context.bot, msg.chat_id)
     async with hourglass(msg):
         recs = await get_personalized_recommendations(user_id)
 
     if not recs:
-        await msg.reply_text(t(user_id, "error"))
+        sent_err = await msg.reply_text(t(user_id, "error"))
+        track_temp_msg(sent_err)
         return
 
     REC_SESSIONS[user_id] = recs
@@ -1460,11 +1490,12 @@ async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     for i, tr in enumerate(recs):
         lbl = f"🎵 {tr['artist']} — {tr['title']}" if tr.get("artist") else f"🎵 {tr['title']}"
         rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"rec:{i}")])
-    await msg.reply_text(
+    sent_rec = await msg.reply_text(
         header,
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(rows),
     )
+    track_temp_msg(sent_rec)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1722,11 +1753,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         full_text = f"{header}\n\n{lyrics}"
         if len(full_text) > 3950:
             full_text = full_text[:3950] + "\n..."
-        await query.message.reply_text(
+        sent_lyr = await query.message.reply_text(
             full_text,
             parse_mode=ParseMode.HTML,
             reply_markup=lyrics_translate_button(tid, user_id),
         )
+        track_temp_msg(sent_lyr)
         return
 
     if data.startswith("tr:"):
@@ -1854,6 +1886,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     track_user(update, inc_request=True)
 
     audio_only = bool(AUDIO_ONLY_DOMAIN_REGEX.search(url))
+    await cleanup_temp_msgs(context.bot, msg.chat_id)
     await context.bot.send_chat_action(
         chat_id=msg.chat_id,
         action=ChatAction.UPLOAD_VOICE if audio_only else ChatAction.UPLOAD_VIDEO,
@@ -1880,11 +1913,21 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
                 # 1) Send video (unless audio-only source)
                 if not audio_only:
-                    vid_caption = (info["title"][:160]) if info["title"] and info["title"] != "media" else None
+                    clean_title = (
+                        info["title"][:160].replace("<", "&lt;").replace(">", "&gt;")
+                        if info["title"] and info["title"] != "media"
+                        else ""
+                    )
+                    vid_caption = (
+                        f"{clean_title}\n\n🎧 {BOT_TAG_HTML}"
+                        if clean_title
+                        else f"🎧 {BOT_TAG_HTML}"
+                    )
                     with open(media_path, "rb") as f:
                         sent_vid = await msg.reply_video(
                             video=f,
                             caption=vid_caption,
+                            parse_mode=ParseMode.HTML,
                             supports_streaming=True,
                         )
                     remember_msg(
@@ -2014,6 +2057,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
     track_user(update)
+    await cleanup_temp_msgs(context.bot, msg.chat_id)
 
     # Maintenance mode guard
     if BOT_CONFIG.get("maintenance", False) and user_id != OWNER_ID:
