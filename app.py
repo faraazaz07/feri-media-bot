@@ -370,9 +370,26 @@ def t(user_id: int | None, key: str) -> str:
 
 
 def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
-    row = [KeyboardButton("🎯"), KeyboardButton("❤️")]
+    lang = get_lang(user_id)
+    rec_label = {
+        "fa": "پیشنهاد برای تو",
+        "en": "For You",
+        "ru": "Для тебя",
+        "tr": "Senin İçin",
+        "ar": "لك",
+        "de": "Für dich",
+    }.get(lang, "For You")
+    liked_label = {
+        "fa": "آهنگ‌های من",
+        "en": "My Songs",
+        "ru": "Мои треки",
+        "tr": "Şarkılarım",
+        "ar": "أغانيّ",
+        "de": "Meine Songs",
+    }.get(lang, "My Songs")
+    row = [KeyboardButton(rec_label), KeyboardButton(liked_label)]
     if user_id == OWNER_ID:
-        row.append(KeyboardButton("🛠"))
+        row.append(KeyboardButton("ادمین"))
     return ReplyKeyboardMarkup(
         [row],
         resize_keyboard=True,
@@ -381,6 +398,12 @@ def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
 
 
 FORYOU_BUTTON_TEXTS = {
+    "پیشنهاد برای تو",
+    "For You",
+    "Для тебя",
+    "Senin İçin",
+    "لك",
+    "Für dich",
     "🎯",
     "🎯 پیشنهاد برای تو",
     "🎯 For You",
@@ -390,6 +413,12 @@ FORYOU_BUTTON_TEXTS = {
     "🎯 Für dich",
 }
 LIKED_BUTTON_TEXTS = {
+    "آهنگ‌های من",
+    "My Songs",
+    "Мои треки",
+    "Şarkılarım",
+    "أغانيّ",
+    "Meine Songs",
     "❤️",
     "❤️ آهنگ‌های من",
     "❤️ My Songs",
@@ -399,9 +428,9 @@ LIKED_BUTTON_TEXTS = {
     "❤️ Meine Songs",
 }
 ADMIN_BUTTON_TEXTS = {
-    "🛠",
     "ادمین",
     "پنل ادمین",
+    "🛠",
 }
 
 
