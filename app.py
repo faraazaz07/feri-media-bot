@@ -540,11 +540,20 @@ def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
         "ar": "أغانيّ",
         "de": "Meine Songs",
     }.get(lang, "My Songs")
-    row = [KeyboardButton(rec_label), KeyboardButton(liked_label)]
+    ig_label = {
+        "fa": "اتصال اینستاگرام",
+        "en": "Instagram",
+        "ru": "Instagram",
+        "tr": "Instagram",
+        "ar": "إنستغرام",
+        "de": "Instagram",
+    }.get(lang, "Instagram")
+    row1 = [KeyboardButton(rec_label), KeyboardButton(liked_label)]
+    row2 = [KeyboardButton(ig_label)]
     if user_id == OWNER_ID:
-        row.append(KeyboardButton("ادمین"))
+        row2.append(KeyboardButton("ادمین"))
     return ReplyKeyboardMarkup(
-        [row],
+        [row1, row2],
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -590,6 +599,13 @@ ADMIN_BUTTON_TEXTS = {
     "ادمین",
     "پنل ادمین",
     "🛠",
+}
+IG_BUTTON_TEXTS = {
+    "اتصال اینستاگرام",
+    "اینستاگرام",
+    "Instagram",
+    "إنستغرام",
+    "📸 اتصال اینستاگرام",
 }
 
 
@@ -2710,6 +2726,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text in LIKED_BUTTON_TEXTS:
         await cmd_liked(update, context)
         return
+    if text in IG_BUTTON_TEXTS:
+        await cmd_ig(update, context)
+        return
 
     urls = URL_REGEX.findall(text)
     media_urls = [u for u in urls if MEDIA_DOMAIN_REGEX.search(u)]
@@ -2837,31 +2856,35 @@ async def _send_ig_link_card(target_msg, user_id: int, edit: bool = False) -> No
     linked_ig = _find_ig_for_tg(user_id)
     if linked_ig:
         text = (
-            f"📸 <b>اتصال اینستاگرام فعاله ✅</b>\n\n"
-            f"هر ریلز یا پستی که توی دایرکت <b>@{IG_PAGE_USERNAME}</b> بفرستی، همون‌جا اینجا برات دانلود و با آهنگش ارسال میشه.\n\n"
-            f"اگه می‌خوای پیج دیگه‌ای رو وصل کنی، این کد جدید رو براش دایرکت کن:\n"
+            f"<b>اتصال اینستاگرام فعاله ✅</b>\n\n"
+            f"الان هر ریلز یا پستی که توی اینستاگرام دایرکت کنی به پیج <b>@{IG_PAGE_USERNAME}</b>، "
+            f"بات بدون نیاز به کپی کردن لینک، همون ویدیو و آهنگ کاملش رو مستقیم برات می‌فرسته همین‌جا!\n\n"
+            f"اگه می‌خوای پیج دیگه‌ای رو وصل کنی، این کد جدید رو براش دایرکت کن (با یک تپ کپی میشه):\n"
             f"<code>{code}</code>\n"
-            f"⏳ اعتبار: ۱۵ دقیقه"
+            f"اعتبار کد: ۱۵ دقیقه"
         )
         kb = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton(f"📩 دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
-                [InlineKeyboardButton("🔌 قطع اتصال", callback_data="ig:unlink")],
+                [InlineKeyboardButton(f"دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
+                [InlineKeyboardButton("قطع اتصال", callback_data="ig:unlink")],
             ]
         )
     else:
         text = (
-            f"📸 <b>اتصال به اینستاگرام (@{IG_PAGE_USERNAME})</b>\n\n"
-            f"۱. روی دکمه پایین بزن و وارد دایرکت پیج شو.\n"
-            f"۲. این کد ۶ رقمی رو براش بفرست:\n\n"
-            f"<code>{code}</code>\n\n"
-            f"⏳ اعتبار کد: ۱۵ دقیقه\n"
-            f"بعد از وصل شدن، هر ریلز یا پستی رو دایرکت کنی، ویدیو و آهنگ کاملش مستقیم میاد اینجا!"
+            f"<b>اتصال اینستاگرام به {BOT_DISPLAY_NAME}</b>\n\n"
+            f"این قابلیت چیه؟\n"
+            f"بعد از وصل کردن اکانتت، دیگه لازم نیست لینک ریلز رو کپی کنی! فقط هر ریلز یا پستی که دوست داشتی رو توی اینستاگرام فوروارد (دایرکت) کن برای پیج <b>@{IG_PAGE_USERNAME}</b> — خودکار ویدیو و آهنگ کاملش میاد همین‌جا تو تلگرام!\n\n"
+            f"<b>روش اتصال (فقط یک بار):</b>\n"
+            f"۱. روی این کد بزن تا کپی بشه:\n"
+            f"<code>{code}</code>\n"
+            f"۲. دکمه پایین رو بزن تا دایرکت <b>@{IG_PAGE_USERNAME}</b> باز شه.\n"
+            f"۳. همون کد ۶ رقمی رو براش بفرست — تمام! ✅\n\n"
+            f"اعتبار کد: ۱۵ دقیقه"
         )
         kb = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton(f"📩 باز کردن دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
-                [InlineKeyboardButton("🔄 کد جدید", callback_data="ig:newcode")],
+                [InlineKeyboardButton(f"باز کردن دایرکت @{IG_PAGE_USERNAME}", url=ig_url)],
+                [InlineKeyboardButton("کد جدید", callback_data="ig:newcode")],
             ]
         )
     if edit:
