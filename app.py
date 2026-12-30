@@ -17,11 +17,13 @@ Features:
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -65,6 +67,10 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "faraz_media_bot").strip().lstrip(
 BOT_TAG_HTML = f'<a href="https://t.me/{BOT_USERNAME}">{BOT_DISPLAY_NAME}</a>'
 POWERED_BY_TEXT = "Powered by @txpuw"
 STATE_FILE = os.environ.get("STATE_FILE", "/tmp/tyler_music_state.json")
+STATE_SYNC_URL = os.environ.get("STATE_SYNC_URL", "").strip()
+STATE_SYNC_KEY = os.environ.get("STATE_SYNC_KEY", "").strip()
+_SYNC_LOCK = threading.Lock()
+_SYNC_TIMER: threading.Timer | None = None
 BOT_START_TIME = time.time()
 
 MAX_FILE_BYTES = 48 * 1024 * 1024
@@ -120,25 +126,83 @@ async def cleanup_temp_msgs(bot, chat_id: int) -> None:
             pass
 
 
-def load_state() -> None:
+def _apply_state_dict(data: dict) -> None:
+    if not isinstance(data, dict):
+        return
+    for k, v in data.get("user_lang", {}).items():
+        USER_LANG[int(k)] = v
+    for k, v in data.get("users_db", {}).items():
+        USERS_DB[int(k)] = v
+    for k, v in data.get("user_history", {}).items():
+        USER_HISTORY[int(k)] = v[:30]
+    for k, v in data.get("liked_tracks", {}).items():
+        LIKED_TRACKS[int(k)] = v[:50]
+    if isinstance(data.get("config"), dict):
+        BOT_CONFIG.update(data["config"])
+
+
+def _push_remote_state() -> None:
+    if not (STATE_SYNC_URL and STATE_SYNC_KEY):
+        return
     try:
-        if not os.path.exists(STATE_FILE):
-            return
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        for k, v in data.get("user_lang", {}).items():
-            USER_LANG[int(k)] = v
-        for k, v in data.get("users_db", {}).items():
-            USERS_DB[int(k)] = v
-        for k, v in data.get("user_history", {}).items():
-            USER_HISTORY[int(k)] = v[:30]
-        for k, v in data.get("liked_tracks", {}).items():
-            LIKED_TRACKS[int(k)] = v[:50]
-        if isinstance(data.get("config"), dict):
-            BOT_CONFIG.update(data["config"])
-        logger.info("Loaded state: %d users", len(USERS_DB))
+            raw = f.read()
+        with httpx.Client(timeout=10.0) as client:
+            r = client.put(
+                STATE_SYNC_URL,
+                content=raw.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-State-Key": STATE_SYNC_KEY,
+                },
+            )
+            if r.status_code != 200:
+                logger.warning("Remote state sync PUT HTTP %s", r.status_code)
     except Exception as exc:
-        logger.warning("Failed to load state: %s", exc)
+        logger.warning("Remote state sync PUT failed: %s", exc)
+
+
+def _schedule_remote_sync() -> None:
+    global _SYNC_TIMER
+    if not (STATE_SYNC_URL and STATE_SYNC_KEY):
+        return
+    with _SYNC_LOCK:
+        if _SYNC_TIMER is not None:
+            _SYNC_TIMER.cancel()
+        _SYNC_TIMER = threading.Timer(1.5, _push_remote_state)
+        _SYNC_TIMER.daemon = True
+        _SYNC_TIMER.start()
+
+
+def load_state() -> None:
+    loaded_remote = False
+    if STATE_SYNC_URL and STATE_SYNC_KEY:
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.get(
+                    STATE_SYNC_URL,
+                    headers={"X-State-Key": STATE_SYNC_KEY},
+                )
+            if r.status_code == 200 and r.text.strip():
+                data = r.json()
+                _apply_state_dict(data)
+                loaded_remote = True
+                logger.info("Loaded state from remote KV: %d users", len(USERS_DB))
+            else:
+                logger.warning("Remote state GET HTTP %s", r.status_code)
+        except Exception as exc:
+            logger.warning("Failed to load remote state: %s", exc)
+
+    if not loaded_remote:
+        try:
+            if not os.path.exists(STATE_FILE):
+                return
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            _apply_state_dict(data)
+            logger.info("Loaded state from local file: %d users", len(USERS_DB))
+        except Exception as exc:
+            logger.warning("Failed to load state: %s", exc)
 
 
 def save_state() -> None:
@@ -154,6 +218,7 @@ def save_state() -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, STATE_FILE)
+        _schedule_remote_sync()
     except Exception as exc:
         logger.warning("Failed to save state: %s", exc)
 
@@ -1452,14 +1517,16 @@ def admin_main_markup() -> InlineKeyboardMarkup:
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
+    track_user(update)
     if update.effective_user.id != OWNER_ID:
         return
     ADMIN_STATE.pop(OWNER_ID, None)
     await cleanup_temp_msgs(context.bot, update.message.chat_id)
+    safe_footer = html.escape(str(BOT_CONFIG.get("footer", POWERED_BY_TEXT)))
     sent = await update.message.reply_text(
         f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
         f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
-        f"🏷 فوتر فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+        f"🏷 فوتر فعلی: <code>{safe_footer}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=admin_main_markup(),
     )
@@ -1539,6 +1606,7 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_liked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
     items = LIKED_TRACKS.get(user_id or 0, [])
     if not items:
@@ -1566,12 +1634,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     data = query.data
     user_id = query.from_user.id if query.from_user else None
+    track_user(update)
 
     if data.startswith("lang:"):
         await query.answer()
         code = data.split(":", 1)[1]
         if code in LANGUAGES and user_id:
             USER_LANG[user_id] = code
+            if user_id in USERS_DB:
+                USERS_DB[user_id]["lang"] = code
             save_state()
         await query.edit_message_text(
             f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
@@ -1592,10 +1663,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 برگشت به پنل", callback_data="adm:home")]])
         if action == "home":
             ADMIN_STATE.pop(OWNER_ID, None)
+            safe_footer = html.escape(str(BOT_CONFIG.get("footer", POWERED_BY_TEXT)))
             await query.edit_message_text(
                 f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
                 f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
-                f"🏷 فوتر فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+                f"🏷 فوتر فعلی: <code>{safe_footer}</code>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=admin_main_markup(),
             )
@@ -1608,16 +1680,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             lines = [f"👥 <b>لیست کاربران ({len(sorted_users)})</b>\n"]
             for i, u in enumerate(sorted_users[:40], start=1):
-                un = f"@{u['username']}" if u.get("username") else "—"
+                un = f"@{html.escape(str(u['username']))}" if u.get("username") else "—"
+                nm = html.escape(str(u.get("name", "User")))
                 lines.append(
-                    f"{i}. <b>{u.get('name', 'User')}</b> ({un})\n"
-                    f"   ID: <code>{u['id']}</code> | زبان: {u.get('lang', 'fa')} | درخواست: {u.get('requests', 0)}"
+                    f"{i}. <b>{nm}</b> ({un})\n"
+                    f"   ID: <code>{u['id']}</code> | زبان: {html.escape(str(u.get('lang', 'fa')))} | درخواست: {u.get('requests', 0)}"
                 )
             if len(sorted_users) > 40:
                 lines.append(f"\n... و {len(sorted_users) - 40} کاربر دیگر")
-            await query.edit_message_text(
-                "\n".join(lines)[:4000], parse_mode=ParseMode.HTML, reply_markup=back_kb
-            )
+            txt = "\n".join(lines)[:4000]
+            try:
+                await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=back_kb)
+            except Exception as exc:
+                if "message is not modified" not in str(exc).lower():
+                    logger.warning("adm:users edit failed: %s", exc)
+                    await query.edit_message_text(txt, reply_markup=back_kb)
         elif action == "stats":
             total_reqs = sum(int(u.get("requests", 0)) for u in USERS_DB.values())
             total_likes = sum(len(v) for v in LIKED_TRACKS.values())
@@ -1626,6 +1703,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             up_str = f"{up_min // 60}h {up_min % 60}m"
             ai_st = "روشن 🟢" if BOT_CONFIG.get("ai_chat", True) else "خاموش 🔴"
             mt_st = "فعال 🟠" if BOT_CONFIG.get("maintenance", False) else "غیرفعال ⚪️"
+            safe_footer = html.escape(str(BOT_CONFIG.get("footer", POWERED_BY_TEXT)))
             await query.edit_message_text(
                 f"📊 <b>آمار {BOT_DISPLAY_NAME}</b>\n\n"
                 f"👥 تعداد کاربران: <b>{len(USERS_DB)}</b>\n"
@@ -1635,7 +1713,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 f"⏱ آپتایم: <b>{up_str}</b>\n"
                 f"🤖 چت هوشمند: {ai_st}\n"
                 f"🛠 حالت تعمیرات: {mt_st}\n"
-                f"🏷 فوتر: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+                f"🏷 فوتر: <code>{safe_footer}</code>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=back_kb,
             )
