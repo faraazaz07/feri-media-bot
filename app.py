@@ -50,6 +50,15 @@ from telegram.ext import (
 )
 import yt_dlp
 
+# Apply Telegram Bot API 9.4 "primary" (blue) style to every inline glass button
+_OrigInlineKeyboardButton = InlineKeyboardButton
+
+
+def InlineKeyboardButton(*args, **kwargs):
+    if "style" not in kwargs and "api_kwargs" not in kwargs:
+        kwargs["api_kwargs"] = {"style": "primary"}
+    return _OrigInlineKeyboardButton(*args, **kwargs)
+
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
