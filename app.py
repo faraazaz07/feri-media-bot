@@ -84,8 +84,16 @@ SONG_INTENT_REGEX = re.compile(
     r"(اسم\s*آهنگ|اسم\s*اهنگ|آهنگش|اهنگش|موزیکش|این\s*آهنگ|این\s*اهنگ|شازم|shazam|what\s*song|song\s*name|track\s*name|find\s*song|find\s*music)",
     re.IGNORECASE,
 )
+WAKE_WORD_REGEX = re.compile(
+    r"^\s*(?:تایلر|تایار|tyler)\b[\s,:،؛!.\-]*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+WAKE_FILLER_REGEX = re.compile(
+    r"(?:آهنگ|اهنگ|موزیک|موزيك|ترک|song|track|music|رو|را|برام|واسم|لطفا|لطفاً|بفرست|بده|پیدا\s*کن|پخش\s*کن|دانلود\s*کن|بذار|بیار|send|play|find|download)",
+    re.IGNORECASE,
+)
 
-# State (persisted best-effort to STATE_FILE JSON)
+# State (persisted best-effort to STATE_FILE JSON + optional remote Cloudflare KV)
 USER_LANG: dict[int, str] = {}
 USERS_DB: dict[int, dict] = {}
 USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
@@ -94,8 +102,10 @@ BOT_CONFIG: dict = {
     "footer": POWERED_BY_TEXT,
     "ai_chat": True,
     "maintenance": False,
+    "force_join_enabled": False,
+    "force_join_channel": "@zurxpuw",
 }
-ADMIN_STATE: dict[int, str] = {}  # owner_id -> "broadcast" | "set_footer"
+ADMIN_STATE: dict[int, str] = {}  # owner_id -> "broadcast" | "set_footer" | "set_fj"
 TRACK_CACHE: dict[str, dict] = {}
 LYRICS_CACHE: dict[str, str] = {}
 SIM_SESSIONS: dict[str, dict] = {}
@@ -1493,9 +1503,58 @@ async def get_personalized_recommendations(user_id: int) -> list[dict]:
         return []
 
 
+def normalize_channel(raw: str) -> str:
+    s = (raw or "").strip()
+    s = re.sub(r"^https?://(?:t\.me|telegram\.me)/", "", s, flags=re.IGNORECASE)
+    s = s.split("?", 1)[0].split("/", 1)[0].strip()
+    if s and not s.startswith("@") and not s.startswith("-"):
+        s = "@" + s
+    return s
+
+
+async def is_user_joined(bot, user_id: int | None) -> bool:
+    if not user_id or user_id == OWNER_ID:
+        return True
+    if not BOT_CONFIG.get("force_join_enabled", False):
+        return True
+    ch = normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw"))
+    if not ch:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=ch, user_id=user_id)
+        return member.status in ("member", "administrator", "creator")
+    except Exception as exc:
+        logger.warning("Force-join check failed for %s: %s (failing open)", ch, exc)
+        return True
+
+
+def force_join_markup() -> InlineKeyboardMarkup:
+    ch = normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw")).lstrip("@")
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📢 عضویت در کانال / Join Channel", url=f"https://t.me/{ch}")],
+            [InlineKeyboardButton("✅ عضو شدم / I Joined", callback_data="fj:check")],
+        ]
+    )
+
+
+async def send_force_join_prompt(msg) -> None:
+    ch = normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw"))
+    sent = await msg.reply_text(
+        f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
+        f"برای استفاده از ربات، اول توی کانال زیر عضو شو و بعد روی <b>«عضو شدم»</b> بزن:\n"
+        f"<b>{html.escape(ch)}</b>\n\n"
+        f"Please join <b>{html.escape(ch)}</b> first, then tap <b>I Joined</b>.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=force_join_markup(),
+    )
+    track_temp_msg(sent)
+
+
 def admin_main_markup() -> InlineKeyboardMarkup:
     ai_icon = "🟢" if BOT_CONFIG.get("ai_chat", True) else "🔴"
     mt_icon = "🟠" if BOT_CONFIG.get("maintenance", False) else "⚪️"
+    fj_icon = "🔒" if BOT_CONFIG.get("force_join_enabled", False) else "🔓"
     return InlineKeyboardMarkup(
         [
             [
@@ -1505,6 +1564,10 @@ def admin_main_markup() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("📢 پیام همگانی", callback_data="adm:broadcast"),
                 InlineKeyboardButton("✏️ تغییر فوتر", callback_data="adm:footer"),
+            ],
+            [
+                InlineKeyboardButton(f"{fj_icon} جوین اجباری", callback_data="adm:toggle_fj"),
+                InlineKeyboardButton("📣 کانال جوین", callback_data="adm:set_fj"),
             ],
             [
                 InlineKeyboardButton(f"{ai_icon} چت هوشمند", callback_data="adm:toggle_ai"),
@@ -1576,6 +1639,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(update.message)
+        return
     if user_id and user_id in USER_LANG:
         await update.message.reply_text(
             f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
@@ -1635,6 +1701,26 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     data = query.data
     user_id = query.from_user.id if query.from_user else None
     track_user(update)
+
+    if data == "fj:check":
+        if await is_user_joined(context.bot, user_id):
+            await query.answer("✅ عضویت تایید شد!")
+            if user_id and user_id in USER_LANG:
+                await query.edit_message_text(
+                    f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.message.reply_text("🎵", reply_markup=main_reply_keyboard(user_id))
+            else:
+                await query.edit_message_text(
+                    f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
+                    "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=language_markup(),
+                )
+        else:
+            await query.answer("❌ هنوز توی کانال عضو نشدی!", show_alert=True)
+        return
 
     if data.startswith("lang:"):
         await query.answer()
@@ -1742,6 +1828,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             BOT_CONFIG["maintenance"] = not BOT_CONFIG.get("maintenance", False)
             save_state()
             await query.edit_message_reply_markup(reply_markup=admin_main_markup())
+        elif action == "toggle_fj":
+            BOT_CONFIG["force_join_enabled"] = not BOT_CONFIG.get("force_join_enabled", False)
+            save_state()
+            await query.edit_message_reply_markup(reply_markup=admin_main_markup())
+        elif action == "set_fj":
+            ADMIN_STATE[OWNER_ID] = "set_fj"
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو", callback_data="adm:home")]])
+            cur_ch = html.escape(normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw")))
+            await query.edit_message_text(
+                f"📣 آیدی یا لینک کانال جوین اجباری رو بفرست (فعلی: <code>{cur_ch}</code>)\n"
+                "مثال: <code>@zurxpuw</code>\n"
+                "⚠️ یادت باشه ربات باید تو اون کانال <b>ادمین</b> باشه تا بتونه عضویت رو چک کنه.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
         return
 
     if data.startswith("rec:"):
@@ -2118,7 +2219,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             BOT_CONFIG["footer"] = "" if text.lower() == "off" else text
             save_state()
             await msg.reply_text(
-                f"✅ فوتر آپدیت شد: <code>{BOT_CONFIG['footer'] or '(خاموش)'}</code>",
+                f"✅ فوتر آپدیت شد: <code>{html.escape(BOT_CONFIG['footer'] or '(خاموش)')}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_main_markup(),
+            )
+            return
+        if mode == "set_fj":
+            ch = normalize_channel(text)
+            BOT_CONFIG["force_join_channel"] = ch
+            save_state()
+            await msg.reply_text(
+                f"✅ کانال جوین اجباری روی <code>{html.escape(ch)}</code> تنظیم شد!\n"
+                "حتماً ربات رو توش ادمین کن و از پنل ادمین قفل جوین اجباری رو روشن کن.",
                 parse_mode=ParseMode.HTML,
                 reply_markup=admin_main_markup(),
             )
@@ -2147,6 +2259,48 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if BOT_CONFIG.get("maintenance", False) and user_id != OWNER_ID:
         await msg.reply_text("🛠 ربات موقتاً در حال به‌روزرسانیه، چند دقیقه دیگه دوباره امتحان کن! 🎧")
         return
+
+    # Force-join check on all regular messages (owner bypasses)
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(msg)
+        return
+
+    # Wake-word handling ("تایلر ..." / "تایار ..." / "tyler ...")
+    wake_match = WAKE_WORD_REGEX.match(text)
+    if wake_match:
+        tail = (wake_match.group(1) or "").strip()
+        cleaned_song = WAKE_FILLER_REGEX.sub(" ", tail)
+        cleaned_song = re.sub(r"\s+", " ", cleaned_song).strip(" ؟?!.,،")
+        # If the user asked for a specific song after calling "تایلر"/"تایار", find & send it directly!
+        has_song_cue = bool(
+            re.search(r"(آهنگ|اهنگ|موزیک|موزيك|song|track|music|پخش|دانلود|بفرست|play|send)", tail, re.IGNORECASE)
+        )
+        if cleaned_song and has_song_cue:
+            track = {"title": cleaned_song, "artist": "", "shazam_key": "", "album": ""}
+            async with hourglass(msg):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    if audio_path:
+                        await send_song_package(msg, user_id, track, audio_path)
+                    else:
+                        await msg.reply_text(t(user_id, "not_found"))
+            return
+        if not tail:
+            await msg.reply_text("جانم؟ بگو کدوم آهنگ رو می‌خوای برات بیارم 🎧")
+            return
+        # Otherwise let Gemini answer naturally below
+        text = tail
+
+    # In group chats, ignore unrelated chatter unless called by wake word, replied to bot, or media link
+    if msg.chat.type in ("group", "supergroup"):
+        is_reply_to_bot = bool(
+            msg.reply_to_message
+            and msg.reply_to_message.from_user
+            and msg.reply_to_message.from_user.id == context.bot.id
+        )
+        has_media_link = bool(MEDIA_DOMAIN_REGEX.search(text))
+        if not (wake_match or is_reply_to_bot or has_media_link):
+            return
 
     # Persistent bottom keyboard buttons
     if text in ADMIN_BUTTON_TEXTS and user_id == OWNER_ID:
