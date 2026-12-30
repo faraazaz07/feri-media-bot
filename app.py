@@ -396,13 +396,13 @@ def t(user_id: int | None, key: str) -> str:
 def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
     lang = get_lang(user_id)
     rec_label = {
-        "fa": "پیشنهاد برای تو",
-        "en": "For You",
-        "ru": "Для тебя",
-        "tr": "Senin İçin",
-        "ar": "لك",
-        "de": "Für dich",
-    }.get(lang, "For You")
+        "fa": "☕ پیشنهاد برای تو",
+        "en": "☕ For You",
+        "ru": "☕ Для тебя",
+        "tr": "☕ Senin İçin",
+        "ar": "☕ لك",
+        "de": "☕ Für dich",
+    }.get(lang, "☕ For You")
     liked_label = {
         "fa": "آهنگ‌های من",
         "en": "My Songs",
@@ -422,6 +422,12 @@ def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
 
 
 FORYOU_BUTTON_TEXTS = {
+    "☕ پیشنهاد برای تو",
+    "☕ For You",
+    "☕ Для тебя",
+    "☕ Senin İçin",
+    "☕ لك",
+    "☕ Für dich",
     "پیشنهاد برای تو",
     "For You",
     "Для тебя",
