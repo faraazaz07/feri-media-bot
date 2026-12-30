@@ -113,6 +113,7 @@ USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
 REC_SESSIONS: dict[int, list[dict]] = {}  # user_id -> latest recommended tracks
 SEARCH_SESSIONS: dict[str, list[dict]] = {}  # sid -> search result track dicts
 GROUP_SONG_LINKS: dict[str, dict] = {}  # key -> track dict (deep-linked from group videos, persisted in KV)
+FILE_ID_CACHE: dict[str, str] = {}  # _track_key(track) -> Telegram audio file_id (instant 0.2s resend!)
 PENDING_START_SONG: dict[int, str] = {}  # user_id -> song key waiting for force-join verification
 CHAT_GREETINGS_REGEX = re.compile(
     r"^\s*(?:سلام|سل|درود|خوبی|چطوری|چخبرا|چخبر|مرسی|ممنون|دمت\s*گرم|اوکی|باشه|حله|آره|اره|نه|چشم|خدافظ|بای|hi|hello|hey|yo|ok|okay|thanks|thank\s*you|bye|привет|как\s*дела|merhaba|selam|مرحبا|hallo)\s*[!?.،؛]*\s*$",
@@ -172,6 +173,10 @@ def _apply_state_dict(data: dict) -> None:
         for k, v in list(data["group_song_links"].items())[-500:]:
             if isinstance(v, dict) and v.get("title"):
                 GROUP_SONG_LINKS[str(k)] = v
+    if isinstance(data.get("file_id_cache"), dict):
+        for k, v in list(data["file_id_cache"].items())[-500:]:
+            if isinstance(v, str) and v:
+                FILE_ID_CACHE[str(k)] = v
     if isinstance(data.get("config"), dict):
         BOT_CONFIG.update(data["config"])
 
@@ -248,6 +253,7 @@ def save_state() -> None:
             "user_history": {str(k): v[:30] for k, v in USER_HISTORY.items()},
             "liked_tracks": {str(k): v[:50] for k, v in LIKED_TRACKS.items()},
             "group_song_links": dict(list(GROUP_SONG_LINKS.items())[-500:]),
+            "file_id_cache": dict(list(FILE_ID_CACHE.items())[-500:]),
             "config": BOT_CONFIG,
         }
         tmp = STATE_FILE + ".tmp"
@@ -992,6 +998,11 @@ def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
 
 
 async def download_track_audio(track: dict, tmpdir: str) -> str | None:
+    tk = _track_key(track)
+    cached_fid = FILE_ID_CACHE.get(tk)
+    if cached_fid:
+        logger.info("Instant file_id cache hit for: %s", tk)
+        return f"tg_fid:{cached_fid}"
     loop = asyncio.get_running_loop()
     title = (track.get("title") or "").strip()
     artist = (track.get("artist") or "").strip()
@@ -1436,7 +1447,23 @@ async def send_song_package(
     caption = "\n".join(caption_lines)
 
     sent = None
-    if audio_path and os.path.exists(audio_path) and os.path.getsize(audio_path) <= MAX_FILE_BYTES:
+    if audio_path and audio_path.startswith("tg_fid:"):
+        fid = audio_path[7:]
+        try:
+            sent = await target_msg.reply_audio(
+                audio=fid,
+                title=title[:64],
+                performer=artist[:64] or BOT_DISPLAY_NAME,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        except Exception as exc:
+            logger.warning("Cached file_id failed (%s), dropping cache entry", exc)
+            FILE_ID_CACHE.pop(_track_key(track), None)
+            save_state()
+            sent = None
+    elif audio_path and os.path.exists(audio_path) and os.path.getsize(audio_path) <= MAX_FILE_BYTES:
         with open(audio_path, "rb") as f:
             sent = await target_msg.reply_audio(
                 audio=f,
@@ -1446,6 +1473,12 @@ async def send_song_package(
                 parse_mode=ParseMode.HTML,
                 reply_markup=markup,
             )
+        if sent and sent.audio and sent.audio.file_id:
+            FILE_ID_CACHE[_track_key(track)] = sent.audio.file_id
+            if len(FILE_ID_CACHE) > 500:
+                oldest = next(iter(FILE_ID_CACHE))
+                FILE_ID_CACHE.pop(oldest, None)
+            save_state()
     else:
         logger.warning("Sending text-only song card (no audio file) for %s - %s", artist, title)
         sent = await target_msg.reply_text(
@@ -2746,7 +2779,14 @@ async def main() -> None:
     await site.start()
     logger.info("Health server listening on port %d", PORT)
 
-    bot_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    bot_app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
+        .connection_pool_size(16)
+        .pool_timeout(20.0)
+        .build()
+    )
     bot_app.add_handler(CommandHandler("start", cmd_start))
     bot_app.add_handler(CommandHandler("search", cmd_search))
     bot_app.add_handler(CommandHandler("lang", cmd_lang))
