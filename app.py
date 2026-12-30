@@ -99,6 +99,7 @@ USERS_DB: dict[int, dict] = {}
 USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
 REC_SESSIONS: dict[int, list[dict]] = {}  # user_id -> latest recommended tracks
 SEARCH_SESSIONS: dict[str, list[dict]] = {}  # sid -> search result track dicts
+GROUP_SONG_LINKS: dict[str, dict] = {}  # key -> track dict (deep-linked from group videos, persisted in KV)
 CHAT_GREETINGS_REGEX = re.compile(
     r"^\s*(?:سلام|سل|درود|خوبی|چطوری|چخبرا|چخبر|مرسی|ممنون|دمت\s*گرم|اوکی|باشه|حله|آره|اره|نه|چشم|خدافظ|بای|hi|hello|hey|yo|ok|okay|thanks|thank\s*you|bye|привет|как\s*дела|merhaba|selam|مرحبا|hallo)\s*[!?.،؛]*\s*$",
     re.IGNORECASE,
@@ -153,6 +154,10 @@ def _apply_state_dict(data: dict) -> None:
         USER_HISTORY[int(k)] = v[:30]
     for k, v in data.get("liked_tracks", {}).items():
         LIKED_TRACKS[int(k)] = v[:50]
+    if isinstance(data.get("group_song_links"), dict):
+        for k, v in list(data["group_song_links"].items())[-500:]:
+            if isinstance(v, dict) and v.get("title"):
+                GROUP_SONG_LINKS[str(k)] = v
     if isinstance(data.get("config"), dict):
         BOT_CONFIG.update(data["config"])
 
@@ -228,6 +233,7 @@ def save_state() -> None:
             "users_db": {str(k): v for k, v in USERS_DB.items()},
             "user_history": {str(k): v[:30] for k, v in USER_HISTORY.items()},
             "liked_tracks": {str(k): v[:50] for k, v in LIKED_TRACKS.items()},
+            "group_song_links": dict(list(GROUP_SONG_LINKS.items())[-500:]),
             "config": BOT_CONFIG,
         }
         tmp = STATE_FILE + ".tmp"
@@ -1607,6 +1613,9 @@ async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     track_user(update, inc_request=True)
     user_id = update.effective_user.id
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(msg)
+        return
     lang = get_lang(user_id)
     header = {
         "fa": "🎯 <b>پیشنهادهای ویژه بر اساس سلیقه‌ی تو:</b>\nروی هر کدوم بزن تا کامل دانلود و برات ارسال بشه 🎧",
@@ -1792,6 +1801,29 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await is_user_joined(context.bot, user_id):
         await send_force_join_prompt(update.message)
         return
+    # Handle deep-link from a group video button: ?start=song_<key>
+    if context.args and context.args[0].startswith("song_"):
+        skey = context.args[0][5:].strip()
+        track = GROUP_SONG_LINKS.get(skey)
+        if track:
+            track_user(update, inc_request=True)
+            await context.bot.send_chat_action(
+                chat_id=update.message.chat_id, action=ChatAction.UPLOAD_VOICE
+            )
+            async with hourglass(update.message):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    try:
+                        audio_path = await download_track_audio(track, tmpdir)
+                        if audio_path:
+                            await send_song_package(update.message, user_id, track, audio_path)
+                        else:
+                            await update.message.reply_text(t(user_id, "song_dl_failed"))
+                    except Exception as exc:
+                        logger.exception("Deep-link song download failed: %s", exc)
+                        await update.message.reply_text(t(user_id, "song_dl_failed"))
+            return
+        await update.message.reply_text(t(user_id, "not_found"))
+        return
     if user_id and user_id in USER_LANG:
         await update.message.reply_text(
             f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
@@ -1811,6 +1843,10 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     track_user(update)
+    user_id = update.effective_user.id if update.effective_user else None
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(update.message)
+        return
     await update.message.reply_text(
         f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
         "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
@@ -1824,6 +1860,9 @@ async def cmd_liked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(update.message)
+        return
     items = LIKED_TRACKS.get(user_id or 0, [])
     if not items:
         await update.message.reply_text(t(user_id, "liked_empty"))
@@ -1870,6 +1909,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
         else:
             await query.answer("❌ هنوز توی کانال عضو نشدی!", show_alert=True)
+        return
+
+    # Strictly enforce force-join on EVERY non-admin button callback too
+    if not data.startswith("adm:") and not await is_user_joined(context.bot, user_id):
+        await query.answer("❌ اول توی کانال عضو شو!", show_alert=True)
+        if query.message:
+            await send_force_join_prompt(query.message)
         return
 
     if data.startswith("lang:"):
@@ -2277,6 +2323,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
                 # Identify the REAL song used in the video across multiple time windows
                 track = await identify_song_multi_window(media_path, tmpdir)
+                is_group = msg.chat.type in ("group", "supergroup")
 
                 # 1) Send video (unless audio-only source)
                 if not audio_only:
@@ -2290,12 +2337,38 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                         if clean_title
                         else f"🎧 {BOT_TAG_HTML}"
                     )
+                    # In groups: keep chat clean — send ONLY the video with a deep-link button
+                    # to download the song inside private chat!
+                    vid_markup = None
+                    if is_group and track:
+                        skey = uuid.uuid4().hex[:10]
+                        GROUP_SONG_LINKS[skey] = {
+                            "title": track.get("title", ""),
+                            "artist": track.get("artist", ""),
+                            "album": track.get("album", ""),
+                            "shazam_key": track.get("shazam_key", ""),
+                        }
+                        if len(GROUP_SONG_LINKS) > 500:
+                            oldest = next(iter(GROUP_SONG_LINKS))
+                            GROUP_SONG_LINKS.pop(oldest, None)
+                        save_state()
+                        vid_markup = InlineKeyboardMarkup(
+                            [
+                                [
+                                    InlineKeyboardButton(
+                                        "🎧 دانلود آهنگ این ویدیو",
+                                        url=f"https://t.me/{BOT_USERNAME}?start=song_{skey}",
+                                    )
+                                ]
+                            ]
+                        )
                     with open(media_path, "rb") as f:
                         sent_vid = await msg.reply_video(
                             video=f,
                             caption=vid_caption,
                             parse_mode=ParseMode.HTML,
                             supports_streaming=True,
+                            reply_markup=vid_markup,
                         )
                     remember_msg(
                         sent_vid.chat_id,
@@ -2308,6 +2381,8 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                             "song_artist": track["artist"] if track else "",
                         },
                     )
+                    if is_group:
+                        return
 
                 # 2) Send the ACTUAL identified song MP3 (SoundCloud + YouTube multi-client!)
                 if track:
@@ -2340,6 +2415,9 @@ async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TY
         return
     user_id = update.effective_user.id if update.effective_user else None
     track_user(update, inc_request=True)
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(msg)
+        return
 
     tg_obj = msg.audio or msg.voice or msg.video or msg.video_note
     if not tg_obj:
