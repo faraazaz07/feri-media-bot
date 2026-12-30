@@ -618,7 +618,63 @@ def download_media_sync(url: str, out_dir: str, audio_only: bool = False) -> dic
         }
 
 
-def _try_ytdlp_search(search_expr: str, out_dir: str, extra_opts: dict | None = None) -> dict | None:
+UNWANTED_TITLE_WORDS = (
+    "sped up",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "karaoke",
+    "instrumental",
+    "8d audio",
+    "bass boosted",
+    "snippet",
+    "preview",
+    "loop",
+    "tiktok version",
+    "edit audio",
+)
+
+
+def _score_candidate(info: dict, query: str, min_dur: int = 90) -> int | None:
+    """Return quality score for a full original song candidate, or None to reject."""
+    dur = float(info.get("duration") or 0)
+    if dur < min_dur or dur > 600:
+        return None
+    title = (info.get("title") or "").lower()
+    q_low = query.lower()
+
+    # Reject unwanted variants unless explicitly requested in the query
+    for bad in UNWANTED_TITLE_WORDS:
+        if bad in title and bad not in q_low:
+            return None
+    if ("cover" in title and "cover" not in q_low) or ("remix" in title and "remix" not in q_low):
+        return None
+
+    score = 0
+    # Prefer normal song length (2:00 - 5:00)
+    if 120 <= dur <= 320:
+        score += 30
+    elif 90 <= dur <= 420:
+        score += 15
+
+    # Reward query word overlap
+    q_tokens = [w for w in re.split(r"\W+", q_low) if len(w) >= 2]
+    matched = sum(1 for w in q_tokens if w in title)
+    score += matched * 15
+
+    # Reward official/original hints
+    if "official" in title or "original" in title or "audio" in title:
+        score += 8
+    return score
+
+
+def _try_ytdlp_search(
+    search_expr: str,
+    out_dir: str,
+    query: str,
+    min_dur: int = 90,
+    extra_opts: dict | None = None,
+) -> dict | None:
     ydl_opts = {
         "outtmpl": os.path.join(out_dir, "song_%(id)s.%(ext)s"),
         "noplaylist": True,
@@ -652,45 +708,73 @@ def _try_ytdlp_search(search_expr: str, out_dir: str, extra_opts: dict | None = 
             entries = (result or {}).get("entries") or []
             if not entries and result:
                 entries = [result]
+
+            scored = []
             for info in entries:
                 if not info:
                     continue
-                dur = info.get("duration") or 0
-                if dur and dur > 720:
-                    continue
+                s = _score_candidate(info, query, min_dur=min_dur)
+                if s is not None:
+                    scored.append((s, info))
+            scored.sort(key=lambda x: x[0], reverse=True)
+
+            for _score, info in scored[:4]:
                 webpage = info.get("webpage_url") or info.get("url")
                 if not webpage:
                     continue
-                dl_info = ydl.extract_info(webpage, download=True)
-                filepath = str(Path(ydl.prepare_filename(dl_info)).with_suffix(".mp3"))
-                if os.path.exists(filepath) and os.path.getsize(filepath) > 5000:
+                try:
+                    dl_info = ydl.extract_info(webpage, download=True)
+                    filepath = str(Path(ydl.prepare_filename(dl_info)).with_suffix(".mp3"))
+                    if not os.path.exists(filepath):
+                        continue
+                    fsize = os.path.getsize(filepath)
+                    actual_dur = float(dl_info.get("duration") or info.get("duration") or 0)
+                    # Guard against SoundCloud Go+ 30s preview files misreported with full duration!
+                    # At 192 kbps, 60s MP3 ≈ 1.44 MB; 30s preview ≈ 0.72 MB.
+                    if fsize < 950_000:
+                        logger.info(
+                            "Skipping short/preview download (%d bytes, %.0fs): %s",
+                            fsize,
+                            actual_dur,
+                            info.get("title"),
+                        )
+                        try:
+                            os.remove(filepath)
+                        except OSError:
+                            pass
+                        continue
                     return {
                         "path": filepath,
-                        "title": dl_info.get("title") or search_expr,
+                        "title": dl_info.get("title") or query,
                         "uploader": dl_info.get("uploader") or "",
-                        "duration": dl_info.get("duration") or 0,
+                        "duration": actual_dur,
                     }
+                except Exception as item_exc:
+                    logger.debug("Candidate failed (%s): %s", webpage, item_exc)
+                    continue
     except Exception as exc:
         logger.warning("Audio search failed for '%s': %s", search_expr, exc)
     return None
 
 
 def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
-    """Resilient multi-source MP3 downloader: SoundCloud + YouTube multi-client."""
+    """Resilient FULL-LENGTH original song downloader (skips 30s Go+ previews & edits)."""
     q = (query or "").strip()
     if not q:
         return None
 
-    # 1) SoundCloud FIRST (rarely blocks datacenter IPs like Render!)
-    hit = _try_ytdlp_search(f"scsearch3:{q}", out_dir)
+    # 1) SoundCloud deep search (10 results) — skips Go+ 30s previews & remixes/sped-up!
+    hit = _try_ytdlp_search(f"scsearch10:{q}", out_dir, query=q, min_dur=90)
     if hit:
-        logger.info("Downloaded from SoundCloud: %s", q)
+        logger.info("Downloaded FULL track from SoundCloud (%.0fs): %s", hit["duration"], q)
         return hit
 
-    # 2) YouTube with Android / iOS / mweb clients
+    # 2) YouTube multi-client fallback (5 results)
     hit = _try_ytdlp_search(
-        f"ytsearch3:{q}",
+        f"ytsearch5:{q} official audio",
         out_dir,
+        query=q,
+        min_dur=90,
         extra_opts={
             "extractor_args": {
                 "youtube": {"player_client": ["android", "ios", "mweb", "web"]}
@@ -698,10 +782,16 @@ def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
         },
     )
     if hit:
-        logger.info("Downloaded from YouTube: %s", q)
+        logger.info("Downloaded FULL track from YouTube (%.0fs): %s", hit["duration"], q)
         return hit
 
-    logger.warning("All audio sources failed for query: %s", q)
+    # 3) Slightly relaxed duration (60s+) still blocking 30s previews
+    hit = _try_ytdlp_search(f"scsearch10:{q}", out_dir, query=q, min_dur=60)
+    if hit:
+        logger.info("Downloaded track (relaxed min_dur) from SoundCloud (%.0fs): %s", hit["duration"], q)
+        return hit
+
+    logger.warning("All FULL audio sources failed for query: %s", q)
     return None
 
 
