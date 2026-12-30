@@ -70,6 +70,8 @@ SONG_INTENT_REGEX = re.compile(
 # In-memory state (fast, lightweight, zero DB required)
 USER_LANG: dict[int, str] = {}
 TRACK_CACHE: dict[str, dict] = {}
+LYRICS_CACHE: dict[str, str] = {}
+SIM_SESSIONS: dict[str, dict] = {}
 MSG_META: dict[tuple[int, int], dict] = {}  # (chat_id, message_id) -> metadata
 MAX_CACHE_ITEMS = 600
 
@@ -88,8 +90,16 @@ LANGUAGES = {
         "lyrics_loading": "📝 دارم متن آهنگ رو پیدا می‌کنم...",
         "lyrics_not_found": "متن این آهنگ رو نتونستم پیدا کنم 😅",
         "similar_loading": "🎧 دارم آهنگ‌های مشابه رو پیدا می‌کنم...",
-        "similar_header": "🎧 آهنگ‌های مشابه با",
+        "similar_header": "🎧 آهنگ مشابه با",
         "similar_not_found": "فعلاً آهنگ مشابهی براش پیدا نشد 😅",
+        "sim_dl_btn": "⬇️ دانلود",
+        "sim_next_btn": "⏭ بعدی",
+        "sim_loading_dl": "⬇️ دارم فایل کامل این آهنگ رو دانلود می‌کنم...",
+        "sim_loading_preview": "🎧 دارم یه تیکه از آهنگ مشابه بعدی رو آماده می‌کنم...",
+        "sim_end": "به آخر لیست آهنگ‌های مشابه رسیدی! 🎧",
+        "translate_btn": "🌐 ترجمه به فارسی",
+        "translate_loading": "🌐 دارم متن آهنگ رو ترجمه می‌کنم...",
+        "translate_failed": "الان نتونستم ترجمه‌اش کنم 😅 دوباره امتحان کن!",
         "too_big": "فایلش از ۵۰ مگ بزرگ‌تره و تلگرام اجازه نمی‌ده بات بفرسته 😅",
         "dl_failed": "نتونستم این لینک رو دانلود کنم—یا پیج پرایوته یا سایت موقتاً اجازه نداده. یه لینک دیگه تست کن!",
         "video_no_song": "ویدیو رو برات فرستادم، ولی اسم آهنگشو نتونستم تشخیص بدم—اینم صداش 👇",
@@ -110,6 +120,14 @@ LANGUAGES = {
         "similar_loading": "🎧 Finding similar tracks...",
         "similar_header": "🎧 Similar to",
         "similar_not_found": "No similar tracks found right now 😅",
+        "sim_dl_btn": "⬇️ Download",
+        "sim_next_btn": "⏭ Next",
+        "sim_loading_dl": "⬇️ Downloading the full track...",
+        "sim_loading_preview": "🎧 Preparing the next preview...",
+        "sim_end": "You've reached the end of similar tracks! 🎧",
+        "translate_btn": "🌐 Translate to English",
+        "translate_loading": "🌐 Translating lyrics...",
+        "translate_failed": "Couldn't translate right now 😅 Try again!",
         "too_big": "This file is over 50 MB, which is Telegram's bot upload limit 😅",
         "dl_failed": "Couldn't download that link — it may be private or temporarily blocked. Try another link!",
         "video_no_song": "Sent the video! Couldn't match the song name, so here's the audio clip 👇",
@@ -130,6 +148,14 @@ LANGUAGES = {
         "similar_loading": "🎧 Подбираю похожие треки...",
         "similar_header": "🎧 Похожее на",
         "similar_not_found": "Пока не нашлось похожих треков 😅",
+        "sim_dl_btn": "⬇️ Скачать",
+        "sim_next_btn": "⏭ Далее",
+        "sim_loading_dl": "⬇️ Скачиваю полную версию трека...",
+        "sim_loading_preview": "🎧 Готовлю следующий отрывок...",
+        "sim_end": "Это был последний похожий трек! 🎧",
+        "translate_btn": "🌐 Перевести на русский",
+        "translate_loading": "🌐 Перевожу текст...",
+        "translate_failed": "Не удалось перевести 😅 Попробуй ещё раз!",
         "too_big": "Файл больше 50 МБ — ограничение Telegram для ботов 😅",
         "dl_failed": "Не удалось скачать по этой ссылке — возможно, профиль закрыт или сайт временно блокирует.",
         "video_no_song": "Видео готово! Песню распознать не вышло, но вот аудио 👇",
@@ -148,8 +174,16 @@ LANGUAGES = {
         "lyrics_loading": "📝 Şarkı sözlerini arıyorum...",
         "lyrics_not_found": "Bu şarkının sözleri bulunamadı 😅",
         "similar_loading": "🎧 Benzer şarkılar aranıyor...",
-        "similar_header": "🎧 Şuna benzer şarkılar:",
+        "similar_header": "🎧 Şuna benzer:",
         "similar_not_found": "Şu an benzer şarkı bulunamadı 😅",
+        "sim_dl_btn": "⬇️ İndir",
+        "sim_next_btn": "⏭ Sonraki",
+        "sim_loading_dl": "⬇️ Tam sürüm indiriliyor...",
+        "sim_loading_preview": "🎧 Sıradaki önizleme hazırlanıyor...",
+        "sim_end": "Benzer şarkı listesinin sonuna geldin! 🎧",
+        "translate_btn": "🌐 Türkçeye çevir",
+        "translate_loading": "🌐 Sözler çevriliyor...",
+        "translate_failed": "Şu an çeviremedim 😅 Tekrar dene!",
         "too_big": "Dosya 50 MB'tan büyük, Telegram bot sınırını aşıyor 😅",
         "dl_failed": "Bu link indirilemedi — hesap gizli olabilir veya geçici engel olabilir.",
         "video_no_song": "Videoyu gönderdim! Şarkı adı bulunamadı, işte sesi 👇",
@@ -168,8 +202,16 @@ LANGUAGES = {
         "lyrics_loading": "⏳ جاري جلب كلمات الأغنية...",
         "lyrics_not_found": "ما لقيت كلمات لهذه الأغنية 😅",
         "similar_loading": "🎧 جاري البحث عن أغاني مشابهة...",
-        "similar_header": "🎧 أغاني مشابهة لـ",
+        "similar_header": "🎧 أغنية مشابهة لـ",
         "similar_not_found": "ما لقيت أغاني مشابهة حالياً 😅",
+        "sim_dl_btn": "⬇️ تحميل",
+        "sim_next_btn": "⏭ التالي",
+        "sim_loading_dl": "⬇️ جاري تحميل الأغنية الكاملة...",
+        "sim_loading_preview": "🎧 جاري تجهيز المقطع التالي...",
+        "sim_end": "وصلت لنهاية قائمة الأغاني المشابهة! 🎧",
+        "translate_btn": "🌐 ترجمة للعربية",
+        "translate_loading": "🌐 جاري ترجمة الكلمات...",
+        "translate_failed": "ما قدرت أترجم حالياً 😅 جرب مرة ثانية!",
         "too_big": "حجم الملف أكبر من 50 ميجابايت (حد تلجرام للبوتات) 😅",
         "dl_failed": "ما قدرت أحمل هذا الرابط — ممكن الحساب خاص أو محظور مؤقتاً.",
         "video_no_song": "أرسلت لك الفيديو! ما تعرفت على الأغنية لكن هذا الصوت 👇",
@@ -190,6 +232,14 @@ LANGUAGES = {
         "similar_loading": "🎧 Suche ähnliche Songs...",
         "similar_header": "🎧 Ähnlich wie",
         "similar_not_found": "Momentan keine ähnlichen Songs gefunden 😅",
+        "sim_dl_btn": "⬇️ Herunterladen",
+        "sim_next_btn": "⏭ Weiter",
+        "sim_loading_dl": "⬇️ Lade den kompletten Song herunter...",
+        "sim_loading_preview": "🎧 Bereite die nächste Hörprobe vor...",
+        "sim_end": "Ende der ähnlichen Songs erreicht! 🎧",
+        "translate_btn": "🌐 Auf Deutsch übersetzen",
+        "translate_loading": "🌐 Übersetze den Songtext...",
+        "translate_failed": "Übersetzung hat gerade nicht geklappt 😅",
         "too_big": "Die Datei ist größer als 50 MB (Telegram-Limit) 😅",
         "dl_failed": "Konnte diesen Link nicht laden — evtl. privat oder vorübergehend blockiert.",
         "video_no_song": "Video geschickt! Song nicht erkannt, hier ist das Audio 👇",
@@ -246,6 +296,42 @@ def song_buttons(track_id: str, user_id: int | None) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def lyrics_translate_button(track_id: str, user_id: int | None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    t(user_id, "translate_btn"), callback_data=f"tr:{track_id}"
+                )
+            ]
+        ]
+    )
+
+
+def similar_preview_buttons(
+    sid: str, idx: int, total: int, user_id: int | None
+) -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton(t(user_id, "sim_dl_btn"), callback_data=f"smd:{sid}:{idx}"),
+    ]
+    if idx + 1 < total:
+        row.append(
+            InlineKeyboardButton(
+                t(user_id, "sim_next_btn"), callback_data=f"smn:{sid}:{idx + 1}"
+            )
+        )
+    return InlineKeyboardMarkup([row])
+
+
+def cache_sim_session(base_title: str, tracks: list[dict]) -> str:
+    if len(SIM_SESSIONS) > MAX_CACHE_ITEMS:
+        oldest_key = next(iter(SIM_SESSIONS))
+        SIM_SESSIONS.pop(oldest_key, None)
+    sid = uuid.uuid4().hex[:8]
+    SIM_SESSIONS[sid] = {"base_title": base_title, "tracks": tracks}
+    return sid
 
 
 def cache_track(info: dict) -> str:
@@ -543,43 +629,265 @@ async def fetch_lyrics(title: str, artist: str, lang_code: str) -> str | None:
     return None
 
 
-async def fetch_similar_songs(title: str, artist: str, shazam_key: str, lang_code: str) -> str | None:
-    """Fetch similar tracks via ShazamIO related_tracks -> Gemini fallback."""
-    tracks: list[str] = []
+def _extract_preview_url(track: dict) -> str:
+    """Extract official short audio preview URL (.m4a) from Shazam track hub."""
+    hub = track.get("hub") or {}
+    for action in hub.get("actions") or []:
+        if str(action.get("type", "")).lower() == "uri":
+            uri = str(action.get("uri") or "").strip()
+            if uri.startswith("http") and (".m4a" in uri or "audio-ssl.itunes.apple.com" in uri):
+                return uri
+    for opt in hub.get("options") or []:
+        for action in opt.get("actions") or []:
+            uri = str(action.get("uri") or "").strip()
+            if uri.startswith("http") and (".m4a" in uri or "audio-ssl.itunes.apple.com" in uri):
+                return uri
+    return ""
+
+
+async def build_voice_preview(track: dict, out_dir: str, duration: int = 20) -> str | None:
+    """Create a Telegram-ready OGG/Opus voice preview clip for a similar track."""
+    ogg_path = os.path.join(out_dir, f"preview_{uuid.uuid4().hex[:6]}.ogg")
+    raw_path = os.path.join(out_dir, f"raw_{uuid.uuid4().hex[:6]}.m4a")
+
+    # 1) Fast path: official Shazam/Apple preview URL
+    preview_url = (track.get("preview_url") or "").strip()
+    if preview_url:
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                r = await client.get(preview_url)
+                if r.status_code == 200 and len(r.content) > 5000:
+                    with open(raw_path, "wb") as f:
+                        f.write(r.content)
+                    proc = await asyncio.create_subprocess_exec(
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        raw_path,
+                        "-t",
+                        str(duration),
+                        "-vn",
+                        "-c:a",
+                        "libopus",
+                        "-b:a",
+                        "48k",
+                        ogg_path,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc.wait()
+                    if os.path.exists(ogg_path) and os.path.getsize(ogg_path) > 1000:
+                        return ogg_path
+        except Exception as exc:
+            logger.debug("Official preview download failed for '%s': %s", track.get("title"), exc)
+
+    # 2) Fallback: search YouTube & cut a 20s preview from around 0:25
+    query = f"{track.get('artist', '')} {track.get('title', '')}".strip()
+    if not query:
+        return None
+    loop = asyncio.get_running_loop()
+    dl = await loop.run_in_executor(None, download_audio_by_query_sync, query, out_dir)
+    if not dl or not os.path.exists(dl["path"]):
+        return None
+
+    start_sec = "25" if (dl.get("duration") or 0) > 60 else "0"
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-ss",
+        start_sec,
+        "-i",
+        dl["path"],
+        "-t",
+        str(duration),
+        "-vn",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "48k",
+        ogg_path,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await proc.wait()
+    if os.path.exists(ogg_path) and os.path.getsize(ogg_path) > 1000:
+        return ogg_path
+    return None
+
+
+async def fetch_similar_tracks(
+    title: str, artist: str, shazam_key: str, lang_code: str
+) -> list[dict]:
+    """Return structured similar tracks (up to 8) via ShazamIO -> Gemini fallback."""
+    results: list[dict] = []
     if shazam_key:
         try:
             shazam = Shazam()
-            related = await shazam.related_tracks(track_id=int(shazam_key), limit=6, offset=0)
-            for item in (related.get("tracks") or [])[:6]:
+            related = await shazam.related_tracks(
+                track_id=int(shazam_key), limit=8, offset=0
+            )
+            for item in (related.get("tracks") or [])[:8]:
                 rt = (item.get("title") or "").strip()
                 ra = (item.get("subtitle") or "").strip()
-                if rt:
-                    tracks.append(f"• {rt} — {ra}" if ra else f"• {rt}")
+                if not rt:
+                    continue
+                results.append(
+                    {
+                        "title": rt,
+                        "artist": ra,
+                        "shazam_key": str(item.get("key") or ""),
+                        "album": _extract_album(item),
+                        "preview_url": _extract_preview_url(item),
+                    }
+                )
         except Exception as exc:
             logger.debug("Shazam related_tracks failed: %s", exc)
 
-    if tracks:
-        return "\n".join(tracks)
+    if results:
+        return results
 
     # Gemini fallback
     if GEMINI_API_KEY:
         try:
-            lang_name = LANG_DISPLAY.get(lang_code, "Persian")
             prompt = (
                 f"List 6 real, well-known songs similar in vibe/genre to '{title}' by '{artist}'. "
-                f"Format strictly as 6 bullet lines: '• Song Title — Artist' (add 3-4 word vibe note in {lang_name} only if helpful). "
-                "No intro, no links, no personal names."
+                "Output STRICTLY one song per line in the format: Song Title ||| Artist Name\n"
+                "No bullets, no numbering, no intro, no extra text, no links."
             )
             ans = await ask_gemini(
                 f"You are a music recommendation engine for {BOT_DISPLAY_NAME}.",
                 prompt,
             )
-            if ans and len(ans) > 15:
-                return ans.strip()
+            for line in (ans or "").splitlines():
+                line = line.strip().lstrip("•-*0123456789. ").strip()
+                if "|||" in line:
+                    t_part, a_part = line.split("|||", 1)
+                    rt, ra = t_part.strip(), a_part.strip()
+                    if rt:
+                        results.append(
+                            {
+                                "title": rt,
+                                "artist": ra,
+                                "shazam_key": "",
+                                "album": "",
+                                "preview_url": "",
+                            }
+                        )
+                elif "—" in line:
+                    t_part, a_part = line.split("—", 1)
+                    rt, ra = t_part.strip(), a_part.strip()
+                    if rt:
+                        results.append(
+                            {
+                                "title": rt,
+                                "artist": ra,
+                                "shazam_key": "",
+                                "album": "",
+                                "preview_url": "",
+                            }
+                        )
         except Exception as exc:
             logger.debug("Gemini similar fallback failed: %s", exc)
 
-    return None
+    return results[:8]
+
+
+async def translate_lyrics(lyrics: str, lang_code: str) -> str | None:
+    """Translate lyrics naturally into the user's selected language via Gemini."""
+    if not GEMINI_API_KEY or not lyrics.strip():
+        return None
+    target_lang = LANG_DISPLAY.get(lang_code, "Persian")
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    prompt = (
+        f"Translate the following song lyrics naturally and poetically into {target_lang}. "
+        "Keep the exact line breaks and verse structure. Output ONLY the translated lyrics — "
+        "no intro, no explanation, no notes, no links.\n\n"
+        f"{lyrics[:3500]}"
+    )
+    payload = {
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": f"You are a poetic lyrics translator for {BOT_DISPLAY_NAME}. Preserve emotion and verse breaks."
+                }
+            ]
+        },
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 2048},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        translated = "".join(p.get("text", "") for p in parts).strip()
+        return translated or None
+    except Exception as exc:
+        logger.warning("Gemini lyrics translation failed: %s", exc)
+        return None
+
+
+async def send_similar_preview(
+    target_msg, user_id: int | None, sid: str, idx: int
+) -> None:
+    """Send ONE similar track as a voice preview with Download & Next buttons."""
+    session = SIM_SESSIONS.get(sid)
+    if not session:
+        await target_msg.reply_text(t(user_id, "similar_not_found"))
+        return
+    tracks = session["tracks"]
+    if idx < 0 or idx >= len(tracks):
+        await target_msg.reply_text(t(user_id, "sim_end"))
+        return
+
+    track = tracks[idx]
+    total = len(tracks)
+    status = await target_msg.reply_text(t(user_id, "sim_loading_preview"))
+    markup = similar_preview_buttons(sid, idx, total, user_id)
+
+    caption_lines = [
+        f"<b>{t(user_id, 'similar_header')} {session['base_title']}</b> ({idx + 1}/{total})",
+        f"🎶 <b>{track['title']}</b>",
+    ]
+    if track.get("artist"):
+        caption_lines.append(f"👤 {track['artist']}")
+    caption = "\n".join(caption_lines)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            voice_path = await build_voice_preview(track, tmpdir, duration=20)
+            if voice_path and os.path.exists(voice_path):
+                with open(voice_path, "rb") as f:
+                    sent = await target_msg.reply_voice(
+                        voice=f,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+            else:
+                sent = await target_msg.reply_text(
+                    caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            if sent:
+                remember_msg(
+                    sent.chat_id,
+                    sent.message_id,
+                    {
+                        "type": "similar_preview",
+                        "title": track["title"],
+                        "artist": track.get("artist", ""),
+                    },
+                )
+            await status.delete()
+        except Exception as exc:
+            logger.exception("Failed sending similar preview: %s", exc)
+            await status.edit_text(t(user_id, "error"))
 
 
 async def send_song_package(
@@ -670,7 +978,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.message.reply_text(t(user_id, "lyrics_not_found"))
             return
         status = await query.message.reply_text(t(user_id, "lyrics_loading"))
-        lyrics = await fetch_lyrics(track["title"], track.get("artist", ""), get_lang(user_id))
+        lyrics = LYRICS_CACHE.get(tid)
+        if not lyrics:
+            lyrics = await fetch_lyrics(track["title"], track.get("artist", ""), get_lang(user_id))
+            if lyrics:
+                if len(LYRICS_CACHE) > MAX_CACHE_ITEMS:
+                    LYRICS_CACHE.pop(next(iter(LYRICS_CACHE)), None)
+                LYRICS_CACHE[tid] = lyrics
         if not lyrics:
             await status.edit_text(t(user_id, "lyrics_not_found"))
             return
@@ -678,6 +992,38 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if track.get("artist"):
             header += f" — {track['artist']}"
         full_text = f"{header}\n\n{lyrics}"
+        chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)]
+        tr_markup = lyrics_translate_button(tid, user_id)
+        if len(chunks) == 1:
+            await status.edit_text(
+                chunks[0], parse_mode=ParseMode.HTML, reply_markup=tr_markup
+            )
+        else:
+            await status.edit_text(chunks[0], parse_mode=ParseMode.HTML)
+            for chunk in chunks[1:-1]:
+                await query.message.reply_text(chunk)
+            await query.message.reply_text(chunks[-1], reply_markup=tr_markup)
+        return
+
+    if data.startswith("tr:"):
+        tid = data.split(":", 1)[1]
+        track = TRACK_CACHE.get(tid)
+        lyrics = LYRICS_CACHE.get(tid)
+        if not lyrics and track:
+            lyrics = await fetch_lyrics(track["title"], track.get("artist", ""), get_lang(user_id))
+            if lyrics:
+                LYRICS_CACHE[tid] = lyrics
+        if not lyrics:
+            await query.message.reply_text(t(user_id, "lyrics_not_found"))
+            return
+        status = await query.message.reply_text(t(user_id, "translate_loading"))
+        translated = await translate_lyrics(lyrics, get_lang(user_id))
+        if not translated:
+            await status.edit_text(t(user_id, "translate_failed"))
+            return
+        title_str = track["title"] if track else ""
+        header = f"🌐 <b>{title_str}</b>" if title_str else "🌐"
+        full_text = f"{header}\n\n{translated}"
         chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)]
         await status.edit_text(chunks[0], parse_mode=ParseMode.HTML)
         for chunk in chunks[1:]:
@@ -691,17 +1037,59 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.message.reply_text(t(user_id, "similar_not_found"))
             return
         status = await query.message.reply_text(t(user_id, "similar_loading"))
-        sim = await fetch_similar_songs(
+        tracks = await fetch_similar_tracks(
             track["title"],
             track.get("artist", ""),
             track.get("shazam_key", ""),
             get_lang(user_id),
         )
-        if not sim:
+        if not tracks:
             await status.edit_text(t(user_id, "similar_not_found"))
             return
-        header = f"<b>{t(user_id, 'similar_header')} {track['title']}</b>"
-        await status.edit_text(f"{header}\n\n{sim}", parse_mode=ParseMode.HTML)
+        sid = cache_sim_session(track["title"], tracks)
+        await status.delete()
+        await send_similar_preview(query.message, user_id, sid, 0)
+        return
+
+    if data.startswith("smn:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
+        sid, idx_str = parts[1], parts[2]
+        await send_similar_preview(query.message, user_id, sid, int(idx_str))
+        return
+
+    if data.startswith("smd:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            return
+        sid, idx_str = parts[1], parts[2]
+        session = SIM_SESSIONS.get(sid)
+        if not session:
+            await query.message.reply_text(t(user_id, "similar_not_found"))
+            return
+        idx = int(idx_str)
+        if idx < 0 or idx >= len(session["tracks"]):
+            return
+        track = session["tracks"][idx]
+        status = await query.message.reply_text(t(user_id, "sim_loading_dl"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                loop = asyncio.get_running_loop()
+                q_str = f"{track.get('artist', '')} {track['title']}".strip()
+                dl_song = await loop.run_in_executor(
+                    None, download_audio_by_query_sync, q_str, tmpdir
+                )
+                audio_path = (
+                    dl_song["path"]
+                    if (dl_song and os.path.exists(dl_song["path"]))
+                    else None
+                )
+                await send_song_package(query.message, user_id, track, audio_path)
+                await status.delete()
+            except Exception as exc:
+                logger.exception("Similar song full download failed: %s", exc)
+                await status.edit_text(t(user_id, "dl_failed"))
         return
 
 
@@ -965,7 +1353,7 @@ async def main() -> None:
     bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     await bot_app.initialize()
-    await bot_app.bot.delete_webhook(drop_pending_updates=True)
+    await bot_app.bot.delete_webhook(drop_pending_updates=False)
     await bot_app.start()
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     logger.info("%s polling started.", BOT_DISPLAY_NAME)
