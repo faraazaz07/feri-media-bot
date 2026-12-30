@@ -109,6 +109,7 @@ BOT_CONFIG: dict = {
     "maintenance": False,
     "force_join_enabled": False,
     "force_join_channel": "@zurxpuw",
+    "force_join_bot": "@tomcat_vpn_bot",
 }
 ADMIN_STATE: dict[int, str] = {}  # owner_id -> "broadcast" | "set_footer" | "set_fj"
 TRACK_CACHE: dict[str, dict] = {}
@@ -1535,21 +1536,20 @@ async def is_user_joined(bot, user_id: int | None) -> bool:
 
 def force_join_markup() -> InlineKeyboardMarkup:
     ch = normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw")).lstrip("@")
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📢 عضویت در کانال / Join Channel", url=f"https://t.me/{ch}")],
-            [InlineKeyboardButton("✅ عضو شدم / I Joined", callback_data="fj:check")],
-        ]
-    )
+    fb = normalize_channel(BOT_CONFIG.get("force_join_bot", "@tomcat_vpn_bot")).lstrip("@")
+    rows = []
+    if ch:
+        rows.append([InlineKeyboardButton(f"@{ch}", url=f"https://t.me/{ch}")])
+    if fb:
+        rows.append([InlineKeyboardButton(f"@{fb}", url=f"https://t.me/{fb}")])
+    rows.append([InlineKeyboardButton("✅ تایید", callback_data="fj:check")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def send_force_join_prompt(msg) -> None:
-    ch = normalize_channel(BOT_CONFIG.get("force_join_channel", "@zurxpuw"))
     sent = await msg.reply_text(
         f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
-        f"برای استفاده از ربات، اول توی کانال زیر عضو شو و بعد روی <b>«عضو شدم»</b> بزن:\n"
-        f"<b>{html.escape(ch)}</b>\n\n"
-        f"Please join <b>{html.escape(ch)}</b> first, then tap <b>I Joined</b>.",
+        f"برای ادامه، اول وارد لیست زیر شو و بعد روی <b>تایید</b> بزن:",
         parse_mode=ParseMode.HTML,
         reply_markup=force_join_markup(),
     )
