@@ -46,6 +46,8 @@ import yt_dlp
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("tyler-music")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -73,6 +75,7 @@ TRACK_CACHE: dict[str, dict] = {}
 LYRICS_CACHE: dict[str, str] = {}
 SIM_SESSIONS: dict[str, dict] = {}
 MSG_META: dict[tuple[int, int], dict] = {}  # (chat_id, message_id) -> metadata
+LIKED_TRACKS: dict[int, list[dict]] = {}  # user_id -> list of liked track dicts
 MAX_CACHE_ITEMS = 600
 
 # Supported languages
@@ -80,169 +83,151 @@ LANGUAGES = {
     "fa": {
         "button": "🇮🇷 فارسی",
         "welcome": "اینجا میتونی اهنگی رو که میخوای پیدا کنی فقط کافیه یه تیکشو یا اسمشو بفرستی.",
-        "processing": "⏳ دارم بررسی می‌کنم، یه لحظه صبر کن...",
-        "downloading": "⏳ دارم ویدیو رو دانلود می‌کنم و آهنگشو پیدا می‌کنم...",
-        "searching": "🔎 دارم آهنگشو پیدا می‌کنم...",
         "found_header": "🎵 آهنگ پیدا شد",
-        "not_found": "نتونستم آهنگ دقیقشو پیدا کنم 😅 یه تیکه واضح‌تر یا اسمشو بفرست!",
+        "not_found": "نتونستم آهنگشو تشخیص بدم 😅 یه تیکه واضح‌تر یا اسمشو بفرست!",
         "lyrics_btn": "📝 متن آهنگ",
         "similar_btn": "🎧 آهنگ‌های مشابه",
-        "lyrics_loading": "📝 دارم متن آهنگ رو پیدا می‌کنم...",
         "lyrics_not_found": "متن این آهنگ رو نتونستم پیدا کنم 😅",
-        "similar_loading": "🎧 دارم آهنگ‌های مشابه رو پیدا می‌کنم...",
-        "similar_header": "🎧 آهنگ مشابه با",
         "similar_not_found": "فعلاً آهنگ مشابهی براش پیدا نشد 😅",
         "sim_dl_btn": "⬇️ دانلود",
         "sim_next_btn": "⏭ بعدی",
-        "sim_loading_dl": "⬇️ دارم فایل کامل این آهنگ رو دانلود می‌کنم...",
-        "sim_loading_preview": "🎧 دارم یه تیکه از آهنگ مشابه بعدی رو آماده می‌کنم...",
-        "sim_end": "به آخر لیست آهنگ‌های مشابه رسیدی! 🎧",
+        "sim_end": "به آخر لیست رسیدی 🎧",
         "translate_btn": "🌐 ترجمه به فارسی",
-        "translate_loading": "🌐 دارم متن آهنگ رو ترجمه می‌کنم...",
-        "translate_failed": "الان نتونستم ترجمه‌اش کنم 😅 دوباره امتحان کن!",
+        "orig_btn": "📄 متن اصلی",
+        "translate_failed": "الان نتونستم ترجمه‌اش کنم 😅",
+        "liked_empty": "هنوز آهنگی رو لایک نکردی 🤍 زیر هر آهنگ روی قلب بزن تا اینجا ذخیره بشه!",
+        "liked_header": "❤️ آهنگ‌های من",
+        "liked_added": "به آهنگ‌های من اضافه شد ❤️",
+        "liked_removed": "از آهنگ‌های من حذف شد 🤍",
         "too_big": "فایلش از ۵۰ مگ بزرگ‌تره و تلگرام اجازه نمی‌ده بات بفرسته 😅",
-        "dl_failed": "نتونستم این لینک رو دانلود کنم—یا پیج پرایوته یا سایت موقتاً اجازه نداده. یه لینک دیگه تست کن!",
-        "video_no_song": "ویدیو رو برات فرستادم، ولی اسم آهنگشو نتونستم تشخیص بدم—اینم صداش 👇",
+        "dl_failed": "نتونستم این لینک رو دانلود کنم—یا پیج پرایوته یا سایت اجازه نداده.",
+        "video_no_song": "آهنگی توی این ویدیو شناسایی نشد.",
+        "song_dl_failed": "آهنگش رو شناختم ولی الان نتونستم نسخه کاملش رو بگیرم 😅",
         "error": "یه لحظه هنگ کردم، دوباره بفرست!",
     },
     "en": {
         "button": "🇬🇧 English",
         "welcome": "Here you can find any song you want — just send a clip, a link, or its name.",
-        "processing": "⏳ Checking it out, hang on...",
-        "downloading": "⏳ Downloading the clip and identifying the song...",
-        "searching": "🔎 Looking up the track...",
         "found_header": "🎵 Track Found",
         "not_found": "Couldn't recognize that track 😅 Try a clearer clip or send the song name!",
         "lyrics_btn": "📝 Lyrics",
         "similar_btn": "🎧 Similar Music",
-        "lyrics_loading": "📝 Fetching lyrics...",
         "lyrics_not_found": "Couldn't find lyrics for this track 😅",
-        "similar_loading": "🎧 Finding similar tracks...",
-        "similar_header": "🎧 Similar to",
         "similar_not_found": "No similar tracks found right now 😅",
         "sim_dl_btn": "⬇️ Download",
         "sim_next_btn": "⏭ Next",
-        "sim_loading_dl": "⬇️ Downloading the full track...",
-        "sim_loading_preview": "🎧 Preparing the next preview...",
-        "sim_end": "You've reached the end of similar tracks! 🎧",
+        "sim_end": "You've reached the end 🎧",
         "translate_btn": "🌐 Translate to English",
-        "translate_loading": "🌐 Translating lyrics...",
-        "translate_failed": "Couldn't translate right now 😅 Try again!",
+        "orig_btn": "📄 Original",
+        "translate_failed": "Couldn't translate right now 😅",
+        "liked_empty": "No liked songs yet 🤍 Tap the heart under any song to save it here!",
+        "liked_header": "❤️ My Songs",
+        "liked_added": "Saved to My Songs ❤️",
+        "liked_removed": "Removed from My Songs 🤍",
         "too_big": "This file is over 50 MB, which is Telegram's bot upload limit 😅",
-        "dl_failed": "Couldn't download that link — it may be private or temporarily blocked. Try another link!",
-        "video_no_song": "Sent the video! Couldn't match the song name, so here's the audio clip 👇",
+        "dl_failed": "Couldn't download that link — it may be private or blocked.",
+        "video_no_song": "No song was detected in this video.",
+        "song_dl_failed": "Matched the song, but couldn't grab the full track right now 😅",
         "error": "Something glitched for a sec — try sending it again!",
     },
     "ru": {
         "button": "🇷🇺 Русский",
         "welcome": "Здесь можно найти любую песню — просто отправь отрывок, ссылку или название.",
-        "processing": "⏳ Проверяю, секундочку...",
-        "downloading": "⏳ Скачиваю видео и ищу песню...",
-        "searching": "🔎 Ищу трек...",
         "found_header": "🎵 Трек найден",
         "not_found": "Не удалось распознать трек 😅 Отправь более чёткий отрывок или название!",
         "lyrics_btn": "📝 Текст песни",
         "similar_btn": "🎧 Похожая музыка",
-        "lyrics_loading": "📝 Ищу текст песни...",
         "lyrics_not_found": "Текст для этого трека не найден 😅",
-        "similar_loading": "🎧 Подбираю похожие треки...",
-        "similar_header": "🎧 Похожее на",
         "similar_not_found": "Пока не нашлось похожих треков 😅",
         "sim_dl_btn": "⬇️ Скачать",
         "sim_next_btn": "⏭ Далее",
-        "sim_loading_dl": "⬇️ Скачиваю полную версию трека...",
-        "sim_loading_preview": "🎧 Готовлю следующий отрывок...",
-        "sim_end": "Это был последний похожий трек! 🎧",
+        "sim_end": "Это был последний трек 🎧",
         "translate_btn": "🌐 Перевести на русский",
-        "translate_loading": "🌐 Перевожу текст...",
-        "translate_failed": "Не удалось перевести 😅 Попробуй ещё раз!",
+        "orig_btn": "📄 Оригинал",
+        "translate_failed": "Не удалось перевести 😅",
+        "liked_empty": "Пока нет лайкнутых треков 🤍 Нажми на сердце под песней!",
+        "liked_header": "❤️ Мои треки",
+        "liked_added": "Добавлено в Мои треки ❤️",
+        "liked_removed": "Удалено из Моих треков 🤍",
         "too_big": "Файл больше 50 МБ — ограничение Telegram для ботов 😅",
-        "dl_failed": "Не удалось скачать по этой ссылке — возможно, профиль закрыт или сайт временно блокирует.",
-        "video_no_song": "Видео готово! Песню распознать не вышло, но вот аудио 👇",
+        "dl_failed": "Не удалось скачать по этой ссылке.",
+        "video_no_song": "В этом видео не удалось определить песню.",
+        "song_dl_failed": "Песню нашёл, но полную версию сейчас не вышло скачать 😅",
         "error": "Что-то пошло не так, попробуй ещё раз!",
     },
     "tr": {
         "button": "🇹🇷 Türkçe",
         "welcome": "Burada istediğin her şarkıyı bulabilirsin — bir kesit, link veya şarkının adını göndermen yeterli.",
-        "processing": "⏳ Kontrol ediyorum, bir saniye...",
-        "downloading": "⏳ Videoyu indirip şarkıyı buluyorum...",
-        "searching": "🔎 Şarkıyı arıyorum...",
         "found_header": "🎵 Şarkı Bulundu",
         "not_found": "Şarkıyı tanıyamadım 😅 Daha net bir kesit veya adını gönder!",
         "lyrics_btn": "📝 Şarkı Sözleri",
         "similar_btn": "🎧 Benzer Müzikler",
-        "lyrics_loading": "📝 Şarkı sözlerini arıyorum...",
         "lyrics_not_found": "Bu şarkının sözleri bulunamadı 😅",
-        "similar_loading": "🎧 Benzer şarkılar aranıyor...",
-        "similar_header": "🎧 Şuna benzer:",
         "similar_not_found": "Şu an benzer şarkı bulunamadı 😅",
         "sim_dl_btn": "⬇️ İndir",
         "sim_next_btn": "⏭ Sonraki",
-        "sim_loading_dl": "⬇️ Tam sürüm indiriliyor...",
-        "sim_loading_preview": "🎧 Sıradaki önizleme hazırlanıyor...",
-        "sim_end": "Benzer şarkı listesinin sonuna geldin! 🎧",
+        "sim_end": "Listenin sonuna geldin 🎧",
         "translate_btn": "🌐 Türkçeye çevir",
-        "translate_loading": "🌐 Sözler çevriliyor...",
-        "translate_failed": "Şu an çeviremedim 😅 Tekrar dene!",
+        "orig_btn": "📄 Orijinal",
+        "translate_failed": "Şu an çeviremedim 😅",
+        "liked_empty": "Henüz beğendiğin şarkı yok 🤍 Kalbe basıp buraya kaydedebilirsin!",
+        "liked_header": "❤️ Şarkılarım",
+        "liked_added": "Şarkılarıma eklendi ❤️",
+        "liked_removed": "Şarkılarımdan çıkarıldı 🤍",
         "too_big": "Dosya 50 MB'tan büyük, Telegram bot sınırını aşıyor 😅",
-        "dl_failed": "Bu link indirilemedi — hesap gizli olabilir veya geçici engel olabilir.",
-        "video_no_song": "Videoyu gönderdim! Şarkı adı bulunamadı, işte sesi 👇",
+        "dl_failed": "Bu link indirilemedi.",
+        "video_no_song": "Bu videoda bir şarkı tespit edilemedi.",
+        "song_dl_failed": "Şarkıyı buldum ama tam dosyayı şu an indiremedim 😅",
         "error": "Küçük bir sorun oldu, tekrar dener misin?",
     },
     "ar": {
         "button": "🇸🇦 العربية",
         "welcome": "هنا تقدر تلاقي أي أغنية تبغاها — فقط أرسل مقطعاً أو رابطاً أو اسمها.",
-        "processing": "⏳ جاري الفحص، لحظة...",
-        "downloading": "⏳ جاري تحميل الفيديو والتعرف على الأغنية...",
-        "searching": "🔎 جاري البحث عن الأغنية...",
         "found_header": "🎵 تم العثور على الأغنية",
         "not_found": "ما قدرت أتعرف على الأغنية 😅 جرب مقطع أوضح أو أرسل اسمها!",
         "lyrics_btn": "📝 كلمات الأغنية",
         "similar_btn": "🎧 أغاني مشابهة",
-        "lyrics_loading": "⏳ جاري جلب كلمات الأغنية...",
         "lyrics_not_found": "ما لقيت كلمات لهذه الأغنية 😅",
-        "similar_loading": "🎧 جاري البحث عن أغاني مشابهة...",
-        "similar_header": "🎧 أغنية مشابهة لـ",
         "similar_not_found": "ما لقيت أغاني مشابهة حالياً 😅",
         "sim_dl_btn": "⬇️ تحميل",
         "sim_next_btn": "⏭ التالي",
-        "sim_loading_dl": "⬇️ جاري تحميل الأغنية الكاملة...",
-        "sim_loading_preview": "🎧 جاري تجهيز المقطع التالي...",
-        "sim_end": "وصلت لنهاية قائمة الأغاني المشابهة! 🎧",
+        "sim_end": "وصلت لنهاية القائمة 🎧",
         "translate_btn": "🌐 ترجمة للعربية",
-        "translate_loading": "🌐 جاري ترجمة الكلمات...",
-        "translate_failed": "ما قدرت أترجم حالياً 😅 جرب مرة ثانية!",
+        "orig_btn": "📄 الأصل",
+        "translate_failed": "ما قدرت أترجم حالياً 😅",
+        "liked_empty": "ما عندك أغاني مفضلة بعد 🤍 اضغط القلب تحت أي أغنية لحفظها هنا!",
+        "liked_header": "❤️ أغانيّ",
+        "liked_added": "تمت الإضافة إلى أغانيّ ❤️",
+        "liked_removed": "تمت الإزالة من أغانيّ 🤍",
         "too_big": "حجم الملف أكبر من 50 ميجابايت (حد تلجرام للبوتات) 😅",
-        "dl_failed": "ما قدرت أحمل هذا الرابط — ممكن الحساب خاص أو محظور مؤقتاً.",
-        "video_no_song": "أرسلت لك الفيديو! ما تعرفت على الأغنية لكن هذا الصوت 👇",
+        "dl_failed": "ما قدرت أحمل هذا الرابط.",
+        "video_no_song": "ما تم التعرف على أغنية في هذا الفيديو.",
+        "song_dl_failed": "تعرفت على الأغنية بس ما قدرت أحمل النسخة الكاملة حالياً 😅",
         "error": "صار خطأ بسيط، جرب ترسلها مرة ثانية!",
     },
     "de": {
         "button": "🇩🇪 Deutsch",
         "welcome": "Hier findest du jeden Song, den du suchst — schick einfach einen Clip, einen Link oder den Namen.",
-        "processing": "⏳ Ich schau kurz nach...",
-        "downloading": "⏳ Lade das Video herunter und erkenne den Song...",
-        "searching": "🔎 Suche den Song...",
         "found_header": "🎵 Song gefunden",
         "not_found": "Konnte den Song nicht erkennen 😅 Schick einen klareren Clip oder den Namen!",
         "lyrics_btn": "📝 Songtext",
         "similar_btn": "🎧 Ähnliche Musik",
-        "lyrics_loading": "📝 Suche den Songtext...",
         "lyrics_not_found": "Kein Songtext für diesen Track gefunden 😅",
-        "similar_loading": "🎧 Suche ähnliche Songs...",
-        "similar_header": "🎧 Ähnlich wie",
         "similar_not_found": "Momentan keine ähnlichen Songs gefunden 😅",
         "sim_dl_btn": "⬇️ Herunterladen",
         "sim_next_btn": "⏭ Weiter",
-        "sim_loading_dl": "⬇️ Lade den kompletten Song herunter...",
-        "sim_loading_preview": "🎧 Bereite die nächste Hörprobe vor...",
-        "sim_end": "Ende der ähnlichen Songs erreicht! 🎧",
+        "sim_end": "Ende der Liste erreicht 🎧",
         "translate_btn": "🌐 Auf Deutsch übersetzen",
-        "translate_loading": "🌐 Übersetze den Songtext...",
+        "orig_btn": "📄 Original",
         "translate_failed": "Übersetzung hat gerade nicht geklappt 😅",
+        "liked_empty": "Noch keine Favoriten 🤍 Tippe auf das Herz unter einem Song!",
+        "liked_header": "❤️ Meine Songs",
+        "liked_added": "Zu Meine Songs hinzugefügt ❤️",
+        "liked_removed": "Aus Meine Songs entfernt 🤍",
         "too_big": "Die Datei ist größer als 50 MB (Telegram-Limit) 😅",
-        "dl_failed": "Konnte diesen Link nicht laden — evtl. privat oder vorübergehend blockiert.",
-        "video_no_song": "Video geschickt! Song nicht erkannt, hier ist das Audio 👇",
+        "dl_failed": "Konnte diesen Link nicht laden.",
+        "video_no_song": "In diesem Video wurde kein Song erkannt.",
+        "song_dl_failed": "Song erkannt, aber die volle Datei konnte gerade nicht geladen werden 😅",
         "error": "Kurzer Hänger — schick es bitte nochmal!",
     },
 }
@@ -287,12 +272,26 @@ def language_markup() -> InlineKeyboardMarkup:
     )
 
 
+def _track_key(track: dict) -> str:
+    return f"{(track.get('title') or '').strip().lower()}|{(track.get('artist') or '').strip().lower()}"
+
+
+def is_track_liked(user_id: int | None, track: dict) -> bool:
+    if not user_id:
+        return False
+    tk = _track_key(track)
+    return any(_track_key(x) == tk for x in LIKED_TRACKS.get(user_id, []))
+
+
 def song_buttons(track_id: str, user_id: int | None) -> InlineKeyboardMarkup:
+    track = TRACK_CACHE.get(track_id) or {}
+    heart = "❤️" if is_track_liked(user_id, track) else "🤍"
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(t(user_id, "lyrics_btn"), callback_data=f"lyr:{track_id}"),
                 InlineKeyboardButton(t(user_id, "similar_btn"), callback_data=f"sim:{track_id}"),
+                InlineKeyboardButton(heart, callback_data=f"lik:{track_id}"),
             ]
         ]
     )
@@ -304,6 +303,18 @@ def lyrics_translate_button(track_id: str, user_id: int | None) -> InlineKeyboar
             [
                 InlineKeyboardButton(
                     t(user_id, "translate_btn"), callback_data=f"tr:{track_id}"
+                )
+            ]
+        ]
+    )
+
+
+def lyrics_orig_button(track_id: str, user_id: int | None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    t(user_id, "orig_btn"), callback_data=f"orig:{track_id}"
                 )
             ]
         ]
@@ -484,12 +495,15 @@ def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
         return None
 
 
-async def extract_audio_clip(media_path: str, out_dir: str, duration: int = 18) -> str | None:
-    """Extract a clean audio clip for Shazam fingerprinting."""
-    clip_path = os.path.join(out_dir, "shazam_clip.mp3")
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg",
-        "-y",
+async def extract_audio_clip(
+    media_path: str, out_dir: str, start_sec: int = 0, duration: int = 18
+) -> str | None:
+    """Extract a clean audio clip window for Shazam fingerprinting."""
+    clip_path = os.path.join(out_dir, f"shazam_clip_{start_sec}.mp3")
+    cmd = ["ffmpeg", "-y"]
+    if start_sec > 0:
+        cmd += ["-ss", str(start_sec)]
+    cmd += [
         "-i",
         media_path,
         "-t",
@@ -500,12 +514,27 @@ async def extract_audio_clip(media_path: str, out_dir: str, duration: int = 18) 
         "-b:a",
         "128k",
         clip_path,
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
     await proc.wait()
     if os.path.exists(clip_path) and os.path.getsize(clip_path) > 1000:
         return clip_path
+    return None
+
+
+async def identify_song_multi_window(media_path: str, out_dir: str) -> dict | None:
+    """Try multiple audio windows (0s, 12s, 25s) so reels with talking intros still match."""
+    for start in (0, 12, 25):
+        clip = await extract_audio_clip(media_path, out_dir, start_sec=start, duration=18)
+        if not clip:
+            continue
+        track = await identify_song_full(clip)
+        if track:
+            return track
     return None
 
 
@@ -832,9 +861,9 @@ async def translate_lyrics(lyrics: str, lang_code: str) -> str | None:
 
 
 async def send_similar_preview(
-    target_msg, user_id: int | None, sid: str, idx: int
+    bot, target_msg, user_id: int | None, sid: str, idx: int
 ) -> None:
-    """Send ONE similar track as a voice preview with Download & Next buttons."""
+    """Send ONE blind similar track voice preview (no name spoiler!) with Download & Next buttons."""
     session = SIM_SESSIONS.get(sid)
     if not session:
         await target_msg.reply_text(t(user_id, "similar_not_found"))
@@ -846,48 +875,29 @@ async def send_similar_preview(
 
     track = tracks[idx]
     total = len(tracks)
-    status = await target_msg.reply_text(t(user_id, "sim_loading_preview"))
     markup = similar_preview_buttons(sid, idx, total, user_id)
+    caption = f"🎧 {idx + 1}/{total}"
 
-    caption_lines = [
-        f"<b>{t(user_id, 'similar_header')} {session['base_title']}</b> ({idx + 1}/{total})",
-        f"🎶 <b>{track['title']}</b>",
-    ]
-    if track.get("artist"):
-        caption_lines.append(f"👤 {track['artist']}")
-    caption = "\n".join(caption_lines)
-
+    await bot.send_chat_action(chat_id=target_msg.chat_id, action=ChatAction.RECORD_VOICE)
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             voice_path = await build_voice_preview(track, tmpdir, duration=20)
             if voice_path and os.path.exists(voice_path):
                 with open(voice_path, "rb") as f:
-                    sent = await target_msg.reply_voice(
+                    await target_msg.reply_voice(
                         voice=f,
                         caption=caption,
-                        parse_mode=ParseMode.HTML,
                         reply_markup=markup,
                     )
             else:
-                sent = await target_msg.reply_text(
-                    caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-            if sent:
-                remember_msg(
-                    sent.chat_id,
-                    sent.message_id,
-                    {
-                        "type": "similar_preview",
-                        "title": track["title"],
-                        "artist": track.get("artist", ""),
-                    },
-                )
-            await status.delete()
+                # If preview unavailable, skip silently to the next one
+                if idx + 1 < total:
+                    await send_similar_preview(bot, target_msg, user_id, sid, idx + 1)
+                else:
+                    await target_msg.reply_text(t(user_id, "sim_end"))
         except Exception as exc:
             logger.exception("Failed sending similar preview: %s", exc)
-            await status.edit_text(t(user_id, "error"))
+            await target_msg.reply_text(t(user_id, "error"))
 
 
 async def send_song_package(
@@ -952,16 +962,39 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await cmd_start(update, context)
 
 
+async def cmd_liked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    user_id = update.effective_user.id if update.effective_user else None
+    items = LIKED_TRACKS.get(user_id or 0, [])
+    if not items:
+        await update.message.reply_text(t(user_id, "liked_empty"))
+        return
+
+    rows = []
+    for idx, tr in enumerate(items[:25]):
+        label = f"🎵 {tr['title']}"
+        if tr.get("artist"):
+            label += f" — {tr['artist']}"
+        rows.append([InlineKeyboardButton(label[:60], callback_data=f"lp:{idx}")])
+
+    await update.message.reply_text(
+        f"<b>{t(user_id, 'liked_header')}</b> ({len(items)})",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not query.data:
         return
-    await query.answer()
 
     data = query.data
     user_id = query.from_user.id if query.from_user else None
 
     if data.startswith("lang:"):
+        await query.answer()
         code = data.split(":", 1)[1]
         if code in LANGUAGES and user_id:
             USER_LANG[user_id] = code
@@ -971,13 +1004,71 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    if data.startswith("lik:"):
+        tid = data.split(":", 1)[1]
+        track = TRACK_CACHE.get(tid)
+        if not track or not user_id:
+            await query.answer()
+            return
+        user_likes = LIKED_TRACKS.setdefault(user_id, [])
+        tk = _track_key(track)
+        existing_idx = next(
+            (i for i, x in enumerate(user_likes) if _track_key(x) == tk), None
+        )
+        if existing_idx is not None:
+            user_likes.pop(existing_idx)
+            await query.answer(t(user_id, "liked_removed"))
+        else:
+            user_likes.insert(0, dict(track))
+            await query.answer(t(user_id, "liked_added"))
+        try:
+            await query.edit_message_reply_markup(reply_markup=song_buttons(tid, user_id))
+        except Exception as exc:
+            logger.debug("edit_message_reply_markup failed: %s", exc)
+        return
+
+    if data.startswith("lp:"):
+        await query.answer()
+        idx = int(data.split(":", 1)[1])
+        items = LIKED_TRACKS.get(user_id or 0, [])
+        if idx < 0 or idx >= len(items):
+            return
+        track = items[idx]
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_AUDIO
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                loop = asyncio.get_running_loop()
+                q_str = f"{track.get('artist', '')} {track['title']}".strip()
+                dl_song = await loop.run_in_executor(
+                    None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
+                )
+                if not dl_song:
+                    dl_song = await loop.run_in_executor(
+                        None, download_audio_by_query_sync, q_str, tmpdir
+                    )
+                audio_path = (
+                    dl_song["path"]
+                    if (dl_song and os.path.exists(dl_song["path"]))
+                    else None
+                )
+                await send_song_package(query.message, user_id, track, audio_path)
+            except Exception as exc:
+                logger.exception("Liked track download failed: %s", exc)
+                await query.message.reply_text(t(user_id, "song_dl_failed"))
+        return
+
     if data.startswith("lyr:"):
+        await query.answer()
         tid = data.split(":", 1)[1]
         track = TRACK_CACHE.get(tid)
         if not track:
             await query.message.reply_text(t(user_id, "lyrics_not_found"))
             return
-        status = await query.message.reply_text(t(user_id, "lyrics_loading"))
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.TYPING
+        )
         lyrics = LYRICS_CACHE.get(tid)
         if not lyrics:
             lyrics = await fetch_lyrics(track["title"], track.get("artist", ""), get_lang(user_id))
@@ -986,26 +1077,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     LYRICS_CACHE.pop(next(iter(LYRICS_CACHE)), None)
                 LYRICS_CACHE[tid] = lyrics
         if not lyrics:
-            await status.edit_text(t(user_id, "lyrics_not_found"))
+            await query.message.reply_text(t(user_id, "lyrics_not_found"))
             return
         header = f"📝 <b>{track['title']}</b>"
         if track.get("artist"):
             header += f" — {track['artist']}"
         full_text = f"{header}\n\n{lyrics}"
-        chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)]
-        tr_markup = lyrics_translate_button(tid, user_id)
-        if len(chunks) == 1:
-            await status.edit_text(
-                chunks[0], parse_mode=ParseMode.HTML, reply_markup=tr_markup
-            )
-        else:
-            await status.edit_text(chunks[0], parse_mode=ParseMode.HTML)
-            for chunk in chunks[1:-1]:
-                await query.message.reply_text(chunk)
-            await query.message.reply_text(chunks[-1], reply_markup=tr_markup)
+        if len(full_text) > 3950:
+            full_text = full_text[:3950] + "\n..."
+        await query.message.reply_text(
+            full_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=lyrics_translate_button(tid, user_id),
+        )
         return
 
     if data.startswith("tr:"):
+        await query.answer()
         tid = data.split(":", 1)[1]
         track = TRACK_CACHE.get(tid)
         lyrics = LYRICS_CACHE.get(tid)
@@ -1016,27 +1104,57 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not lyrics:
             await query.message.reply_text(t(user_id, "lyrics_not_found"))
             return
-        status = await query.message.reply_text(t(user_id, "translate_loading"))
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.TYPING
+        )
         translated = await translate_lyrics(lyrics, get_lang(user_id))
         if not translated:
-            await status.edit_text(t(user_id, "translate_failed"))
+            await query.message.reply_text(t(user_id, "translate_failed"))
             return
-        title_str = track["title"] if track else ""
-        header = f"🌐 <b>{title_str}</b>" if title_str else "🌐"
+        header = f"🌐 <b>{track['title']}</b>" if track else "🌐"
+        if track and track.get("artist"):
+            header += f" — {track['artist']}"
         full_text = f"{header}\n\n{translated}"
-        chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)]
-        await status.edit_text(chunks[0], parse_mode=ParseMode.HTML)
-        for chunk in chunks[1:]:
-            await query.message.reply_text(chunk)
+        if len(full_text) > 3950:
+            full_text = full_text[:3950] + "\n..."
+        # Edit the exact same lyrics message in-place!
+        await query.edit_message_text(
+            full_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=lyrics_orig_button(tid, user_id),
+        )
+        return
+
+    if data.startswith("orig:"):
+        await query.answer()
+        tid = data.split(":", 1)[1]
+        track = TRACK_CACHE.get(tid)
+        lyrics = LYRICS_CACHE.get(tid)
+        if not lyrics:
+            return
+        header = f"📝 <b>{track['title']}</b>" if track else "📝"
+        if track and track.get("artist"):
+            header += f" — {track['artist']}"
+        full_text = f"{header}\n\n{lyrics}"
+        if len(full_text) > 3950:
+            full_text = full_text[:3950] + "\n..."
+        await query.edit_message_text(
+            full_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=lyrics_translate_button(tid, user_id),
+        )
         return
 
     if data.startswith("sim:"):
+        await query.answer()
         tid = data.split(":", 1)[1]
         track = TRACK_CACHE.get(tid)
         if not track:
             await query.message.reply_text(t(user_id, "similar_not_found"))
             return
-        status = await query.message.reply_text(t(user_id, "similar_loading"))
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.RECORD_VOICE
+        )
         tracks = await fetch_similar_tracks(
             track["title"],
             track.get("artist", ""),
@@ -1044,22 +1162,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             get_lang(user_id),
         )
         if not tracks:
-            await status.edit_text(t(user_id, "similar_not_found"))
+            await query.message.reply_text(t(user_id, "similar_not_found"))
             return
         sid = cache_sim_session(track["title"], tracks)
-        await status.delete()
-        await send_similar_preview(query.message, user_id, sid, 0)
+        await send_similar_preview(context.bot, query.message, user_id, sid, 0)
         return
 
     if data.startswith("smn:"):
+        await query.answer()
         parts = data.split(":")
         if len(parts) != 3:
             return
         sid, idx_str = parts[1], parts[2]
-        await send_similar_preview(query.message, user_id, sid, int(idx_str))
+        await send_similar_preview(context.bot, query.message, user_id, sid, int(idx_str))
         return
 
     if data.startswith("smd:"):
+        await query.answer()
         parts = data.split(":")
         if len(parts) != 3:
             return
@@ -1072,35 +1191,46 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if idx < 0 or idx >= len(session["tracks"]):
             return
         track = session["tracks"][idx]
-        status = await query.message.reply_text(t(user_id, "sim_loading_dl"))
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_AUDIO
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
                 loop = asyncio.get_running_loop()
                 q_str = f"{track.get('artist', '')} {track['title']}".strip()
                 dl_song = await loop.run_in_executor(
-                    None, download_audio_by_query_sync, q_str, tmpdir
+                    None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
                 )
+                if not dl_song:
+                    dl_song = await loop.run_in_executor(
+                        None, download_audio_by_query_sync, q_str, tmpdir
+                    )
                 audio_path = (
                     dl_song["path"]
                     if (dl_song and os.path.exists(dl_song["path"]))
                     else None
                 )
+                if not audio_path:
+                    await query.message.reply_text(t(user_id, "song_dl_failed"))
+                    return
                 await send_song_package(query.message, user_id, track, audio_path)
-                await status.delete()
             except Exception as exc:
                 logger.exception("Similar song full download failed: %s", exc)
-                await status.edit_text(t(user_id, "dl_failed"))
+                await query.message.reply_text(t(user_id, "song_dl_failed"))
         return
 
 
-async def handle_media_link(update: Update, url: str) -> None:
+async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
     msg = update.message
     if not msg:
         return
     user_id = update.effective_user.id if update.effective_user else None
 
-    status = await msg.reply_text(t(user_id, "downloading"))
     audio_only = bool(AUDIO_ONLY_DOMAIN_REGEX.search(url))
+    await context.bot.send_chat_action(
+        chat_id=msg.chat_id,
+        action=ChatAction.UPLOAD_AUDIO if audio_only else ChatAction.UPLOAD_VIDEO,
+    )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
@@ -1114,14 +1244,11 @@ async def handle_media_link(update: Update, url: str) -> None:
 
             file_size = os.path.getsize(media_path)
             if file_size > MAX_FILE_BYTES:
-                await status.edit_text(t(user_id, "too_big"))
+                await msg.reply_text(t(user_id, "too_big"))
                 return
 
-            # Identify song from audio clip via ShazamIO
-            track = None
-            clip_path = await extract_audio_clip(media_path, tmpdir)
-            if clip_path:
-                track = await identify_song_full(clip_path)
+            # Identify the REAL song used in the video across multiple time windows
+            track = await identify_song_multi_window(media_path, tmpdir)
 
             # 1) Send video (unless audio-only source)
             if not audio_only:
@@ -1144,45 +1271,37 @@ async def handle_media_link(update: Update, url: str) -> None:
                     },
                 )
 
-            # 2) Send the identified song audio + Lyrics/Similar buttons + Powered by @txpuw
+            # 2) Send the ACTUAL identified song MP3 (never raw ripped video audio!)
             if track:
                 full_audio_path = media_path if audio_only else None
                 if not full_audio_path:
-                    query_str = f"{track.get('artist', '')} {track['title']}".strip()
-                    dl_song = await loop.run_in_executor(
-                        None, download_audio_by_query_sync, query_str, tmpdir
+                    await context.bot.send_chat_action(
+                        chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO
                     )
+                    q_str = f"{track.get('artist', '')} {track['title']}".strip()
+                    dl_song = await loop.run_in_executor(
+                        None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
+                    )
+                    if not dl_song:
+                        dl_song = await loop.run_in_executor(
+                            None, download_audio_by_query_sync, q_str, tmpdir
+                        )
                     if dl_song and os.path.exists(dl_song["path"]):
                         full_audio_path = dl_song["path"]
-                    else:
-                        full_audio_path = await extract_full_mp3(media_path, tmpdir)
                 await send_song_package(msg, user_id, track, full_audio_path)
+            elif audio_only:
+                fallback_track = {
+                    "title": info["title"][:64],
+                    "artist": info["uploader"][:64],
+                    "shazam_key": "",
+                    "album": "",
+                }
+                await send_song_package(msg, user_id, fallback_track, media_path)
             else:
-                if audio_only:
-                    fallback_track = {
-                        "title": info["title"][:64],
-                        "artist": info["uploader"][:64],
-                        "shazam_key": "",
-                        "album": "",
-                    }
-                    await send_song_package(msg, user_id, fallback_track, media_path)
-                else:
-                    # Still send extracted clip audio with buttons if user wants to ask about it
-                    clip_mp3 = await extract_full_mp3(media_path, tmpdir)
-                    if clip_mp3 and os.path.exists(clip_mp3):
-                        with open(clip_mp3, "rb") as f:
-                            await msg.reply_audio(
-                                audio=f,
-                                title=(info["title"] or "Audio")[:64],
-                                performer=BOT_DISPLAY_NAME,
-                                caption=t(user_id, "video_no_song"),
-                            )
-                        await send_powered_by(msg)
-
-            await status.delete()
+                await msg.reply_text(t(user_id, "video_no_song"))
         except Exception as exc:
             logger.exception("Media download failed for %s: %s", url, exc)
-            await status.edit_text(t(user_id, "dl_failed"))
+            await msg.reply_text(t(user_id, "dl_failed"))
 
 
 async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1196,34 +1315,36 @@ async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TY
     if not tg_obj:
         return
 
-    status = await msg.reply_text(t(user_id, "searching"))
+    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO)
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             tg_file = await context.bot.get_file(tg_obj.file_id)
             raw_path = os.path.join(tmpdir, "incoming_media")
             await tg_file.download_to_drive(raw_path)
 
-            clip_path = await extract_audio_clip(raw_path, tmpdir)
-            if not clip_path:
-                await status.edit_text(t(user_id, "not_found"))
-                return
-
-            track = await identify_song_full(clip_path)
+            track = await identify_song_multi_window(raw_path, tmpdir)
             if not track:
-                await status.edit_text(t(user_id, "not_found"))
+                await msg.reply_text(t(user_id, "not_found"))
                 return
 
             loop = asyncio.get_running_loop()
-            query_str = f"{track.get('artist', '')} {track['title']}".strip()
+            q_str = f"{track.get('artist', '')} {track['title']}".strip()
             dl_song = await loop.run_in_executor(
-                None, download_audio_by_query_sync, query_str, tmpdir
+                None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
             )
-            audio_path = dl_song["path"] if (dl_song and os.path.exists(dl_song["path"])) else clip_path
+            if not dl_song:
+                dl_song = await loop.run_in_executor(
+                    None, download_audio_by_query_sync, q_str, tmpdir
+                )
+            audio_path = (
+                dl_song["path"]
+                if (dl_song and os.path.exists(dl_song["path"]))
+                else None
+            )
             await send_song_package(msg, user_id, track, audio_path)
-            await status.delete()
         except Exception as exc:
             logger.exception("Uploaded media recognition failed: %s", exc)
-            await status.edit_text(t(user_id, "error"))
+            await msg.reply_text(t(user_id, "error"))
 
 
 def build_reply_context(msg) -> str:
@@ -1259,7 +1380,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     media_urls = [u for u in urls if MEDIA_DOMAIN_REGEX.search(u)]
 
     if media_urls:
-        await handle_media_link(update, media_urls[0])
+        await handle_media_link(update, context, media_urls[0])
         return
 
     # If user replied to a video/audio asking what song it is, directly recognize that media!
@@ -1279,31 +1400,33 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await send_song_package(msg, user_id, TRACK_CACHE.get(meta.get("track_id", ""), meta), None)
             return
         if rep.video or rep.audio or rep.voice:
-            # Download replied media & run Shazam
+            # Download replied media & run multi-window Shazam
             tg_obj = rep.audio or rep.voice or rep.video
-            status = await msg.reply_text(t(user_id, "searching"))
+            await context.bot.send_chat_action(
+                chat_id=msg.chat_id, action=ChatAction.UPLOAD_AUDIO
+            )
             with tempfile.TemporaryDirectory() as tmpdir:
                 try:
                     tg_file = await context.bot.get_file(tg_obj.file_id)
                     raw_path = os.path.join(tmpdir, "replied_media")
                     await tg_file.download_to_drive(raw_path)
-                    clip_path = await extract_audio_clip(raw_path, tmpdir)
-                    track = await identify_song_full(clip_path) if clip_path else None
+                    track = await identify_song_multi_window(raw_path, tmpdir)
                     if track:
                         loop = asyncio.get_running_loop()
+                        q_str = f"{track.get('artist', '')} {track['title']}".strip()
                         dl_song = await loop.run_in_executor(
-                            None,
-                            download_audio_by_query_sync,
-                            f"{track.get('artist', '')} {track['title']}".strip(),
-                            tmpdir,
+                            None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
                         )
-                        audio_path = dl_song["path"] if (dl_song and os.path.exists(dl_song["path"])) else clip_path
+                        if not dl_song:
+                            dl_song = await loop.run_in_executor(
+                                None, download_audio_by_query_sync, q_str, tmpdir
+                            )
+                        audio_path = dl_song["path"] if (dl_song and os.path.exists(dl_song["path"])) else None
                         await send_song_package(msg, user_id, track, audio_path)
-                        await status.delete()
                         return
                 except Exception as exc:
                     logger.warning("Replied media recognition failed: %s", exc)
-            await status.edit_text(t(user_id, "not_found"))
+            await msg.reply_text(t(user_id, "not_found"))
             return
 
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
@@ -1343,6 +1466,7 @@ async def main() -> None:
     bot_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     bot_app.add_handler(CommandHandler("start", cmd_start))
     bot_app.add_handler(CommandHandler("lang", cmd_lang))
+    bot_app.add_handler(CommandHandler("liked", cmd_liked))
     bot_app.add_handler(CallbackQueryHandler(on_callback))
     bot_app.add_handler(
         MessageHandler(
