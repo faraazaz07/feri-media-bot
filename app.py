@@ -17,11 +17,14 @@ Features:
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
 import tempfile
+import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -30,6 +33,8 @@ from shazamio import Shazam
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
@@ -54,8 +59,11 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 PORT = int(os.environ.get("PORT", "7860"))
+OWNER_ID = int(os.environ.get("OWNER_ID", "6139621283"))
 BOT_DISPLAY_NAME = "TyLer mUsiC"
 POWERED_BY_TEXT = "Powered by @txpuw"
+STATE_FILE = os.environ.get("STATE_FILE", "/tmp/tyler_music_state.json")
+BOT_START_TIME = time.time()
 
 MAX_FILE_BYTES = 48 * 1024 * 1024
 URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -69,14 +77,122 @@ SONG_INTENT_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# In-memory state (fast, lightweight, zero DB required)
+# State (persisted best-effort to STATE_FILE JSON)
 USER_LANG: dict[int, str] = {}
+USERS_DB: dict[int, dict] = {}
+USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
+REC_SESSIONS: dict[int, list[dict]] = {}  # user_id -> latest recommended tracks
+BOT_CONFIG: dict = {
+    "footer": POWERED_BY_TEXT,
+    "ai_chat": True,
+    "maintenance": False,
+}
+ADMIN_STATE: dict[int, str] = {}  # owner_id -> "broadcast" | "set_footer"
 TRACK_CACHE: dict[str, dict] = {}
 LYRICS_CACHE: dict[str, str] = {}
 SIM_SESSIONS: dict[str, dict] = {}
 MSG_META: dict[tuple[int, int], dict] = {}  # (chat_id, message_id) -> metadata
 LIKED_TRACKS: dict[int, list[dict]] = {}  # user_id -> list of liked track dicts
 MAX_CACHE_ITEMS = 600
+
+
+def load_state() -> None:
+    try:
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in data.get("user_lang", {}).items():
+            USER_LANG[int(k)] = v
+        for k, v in data.get("users_db", {}).items():
+            USERS_DB[int(k)] = v
+        for k, v in data.get("user_history", {}).items():
+            USER_HISTORY[int(k)] = v[:30]
+        for k, v in data.get("liked_tracks", {}).items():
+            LIKED_TRACKS[int(k)] = v[:50]
+        if isinstance(data.get("config"), dict):
+            BOT_CONFIG.update(data["config"])
+        logger.info("Loaded state: %d users", len(USERS_DB))
+    except Exception as exc:
+        logger.warning("Failed to load state: %s", exc)
+
+
+def save_state() -> None:
+    try:
+        payload = {
+            "user_lang": {str(k): v for k, v in USER_LANG.items()},
+            "users_db": {str(k): v for k, v in USERS_DB.items()},
+            "user_history": {str(k): v[:30] for k, v in USER_HISTORY.items()},
+            "liked_tracks": {str(k): v[:50] for k, v in LIKED_TRACKS.items()},
+            "config": BOT_CONFIG,
+        }
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except Exception as exc:
+        logger.warning("Failed to save state: %s", exc)
+
+
+def track_user(update: Update, inc_request: bool = False) -> None:
+    u = update.effective_user
+    if not u:
+        return
+    now = int(time.time())
+    rec = USERS_DB.get(u.id)
+    if not rec:
+        rec = {
+            "id": u.id,
+            "name": (u.full_name or u.first_name or "User").strip(),
+            "username": u.username or "",
+            "lang": USER_LANG.get(u.id, "fa"),
+            "first_seen": now,
+            "last_seen": now,
+            "requests": 0,
+        }
+        USERS_DB[u.id] = rec
+    else:
+        rec["name"] = (u.full_name or u.first_name or rec["name"]).strip()
+        rec["username"] = u.username or rec.get("username", "")
+        rec["lang"] = USER_LANG.get(u.id, rec.get("lang", "fa"))
+        rec["last_seen"] = now
+    if inc_request:
+        rec["requests"] = int(rec.get("requests", 0)) + 1
+    save_state()
+
+
+def record_history(user_id: int | None, track: dict) -> None:
+    if not user_id or not track.get("title"):
+        return
+    hist = USER_HISTORY.setdefault(user_id, [])
+    tk = (track.get("title", "").lower().strip(), track.get("artist", "").lower().strip())
+    hist[:] = [
+        x for x in hist
+        if (x.get("title", "").lower().strip(), x.get("artist", "").lower().strip()) != tk
+    ]
+    hist.insert(0, {"title": track.get("title", ""), "artist": track.get("artist", "")})
+    if len(hist) > 30:
+        del hist[30:]
+    save_state()
+
+
+@asynccontextmanager
+async def hourglass(target_msg):
+    """Send a single ⏳ sticker-like message while working and delete it when done."""
+    status_msg = None
+    try:
+        if target_msg:
+            status_msg = await target_msg.reply_text("⏳")
+    except Exception:
+        status_msg = None
+    try:
+        yield
+    finally:
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
 # Supported languages
 LANGUAGES = {
@@ -253,6 +369,49 @@ def t(user_id: int | None, key: str) -> str:
     return LANGUAGES.get(lang, LANGUAGES["fa"]).get(key, LANGUAGES["fa"][key])
 
 
+def main_reply_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
+    lang = get_lang(user_id)
+    rec_label = {
+        "fa": "🎯 پیشنهاد برای تو",
+        "en": "🎯 For You",
+        "ru": "🎯 Для тебя",
+        "tr": "🎯 Senin İçin",
+        "ar": "🎯 لك",
+        "de": "🎯 Für dich",
+    }.get(lang, "🎯 For You")
+    liked_label = {
+        "fa": "❤️ آهنگ‌های من",
+        "en": "❤️ My Songs",
+        "ru": "❤️ Мои треки",
+        "tr": "❤️ Şarkılarım",
+        "ar": "❤️ أغانيّ",
+        "de": "❤️ Meine Songs",
+    }.get(lang, "❤️ My Songs")
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(rec_label), KeyboardButton(liked_label)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+FORYOU_BUTTON_TEXTS = {
+    "🎯 پیشنهاد برای تو",
+    "🎯 For You",
+    "🎯 Для тебя",
+    "🎯 Senin İçin",
+    "🎯 لك",
+    "🎯 Für dich",
+}
+LIKED_BUTTON_TEXTS = {
+    "❤️ آهنگ‌های من",
+    "❤️ My Songs",
+    "❤️ Мои треки",
+    "❤️ Şarkılarım",
+    "❤️ أغانيّ",
+    "❤️ Meine Songs",
+}
+
+
 def language_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -401,10 +560,13 @@ async def ask_gemini(system_prompt: str, user_text: str, sender_name: str = "") 
 
 
 async def send_powered_by(msg) -> None:
+    footer = (BOT_CONFIG.get("footer") or "").strip()
+    if not footer:
+        return
     try:
-        await msg.reply_text(POWERED_BY_TEXT)
+        await msg.reply_text(footer)
     except Exception as exc:
-        logger.warning("Failed sending Powered by message: %s", exc)
+        logger.warning("Failed sending footer message: %s", exc)
 
 
 def download_media_sync(url: str, out_dir: str, audio_only: bool = False) -> dict:
@@ -456,16 +618,23 @@ def download_media_sync(url: str, out_dir: str, audio_only: bool = False) -> dic
         }
 
 
-def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
-    """Search YouTube for a track name/artist and download MP3 audio."""
+def _try_ytdlp_search(search_expr: str, out_dir: str, extra_opts: dict | None = None) -> dict | None:
     ydl_opts = {
         "outtmpl": os.path.join(out_dir, "song_%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "ytsearch1",
+        "geo_bypass": True,
         "format": "bestaudio/best",
         "max_filesize": MAX_FILE_BYTES,
+        "socket_timeout": 20,
+        "retries": 2,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        },
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -474,25 +643,83 @@ def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
             }
         ],
     }
+    if extra_opts:
+        ydl_opts.update(extra_opts)
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(f"ytsearch1:{query}", download=True)
-            entries = result.get("entries") if result else None
-            info = entries[0] if entries else result
-            if not info:
-                return None
-            filepath = str(Path(ydl.prepare_filename(info)).with_suffix(".mp3"))
-            if not os.path.exists(filepath):
-                return None
-            return {
-                "path": filepath,
-                "title": info.get("title") or query,
-                "uploader": info.get("uploader") or "",
-                "duration": info.get("duration") or 0,
-            }
+            result = ydl.extract_info(search_expr, download=False)
+            entries = (result or {}).get("entries") or []
+            if not entries and result:
+                entries = [result]
+            for info in entries:
+                if not info:
+                    continue
+                dur = info.get("duration") or 0
+                if dur and dur > 720:
+                    continue
+                webpage = info.get("webpage_url") or info.get("url")
+                if not webpage:
+                    continue
+                dl_info = ydl.extract_info(webpage, download=True)
+                filepath = str(Path(ydl.prepare_filename(dl_info)).with_suffix(".mp3"))
+                if os.path.exists(filepath) and os.path.getsize(filepath) > 5000:
+                    return {
+                        "path": filepath,
+                        "title": dl_info.get("title") or search_expr,
+                        "uploader": dl_info.get("uploader") or "",
+                        "duration": dl_info.get("duration") or 0,
+                    }
     except Exception as exc:
-        logger.warning("Audio search download failed for '%s': %s", query, exc)
+        logger.warning("Audio search failed for '%s': %s", search_expr, exc)
+    return None
+
+
+def download_audio_by_query_sync(query: str, out_dir: str) -> dict | None:
+    """Resilient multi-source MP3 downloader: SoundCloud + YouTube multi-client."""
+    q = (query or "").strip()
+    if not q:
         return None
+
+    # 1) SoundCloud FIRST (rarely blocks datacenter IPs like Render!)
+    hit = _try_ytdlp_search(f"scsearch3:{q}", out_dir)
+    if hit:
+        logger.info("Downloaded from SoundCloud: %s", q)
+        return hit
+
+    # 2) YouTube with Android / iOS / mweb clients
+    hit = _try_ytdlp_search(
+        f"ytsearch3:{q}",
+        out_dir,
+        extra_opts={
+            "extractor_args": {
+                "youtube": {"player_client": ["android", "ios", "mweb", "web"]}
+            }
+        },
+    )
+    if hit:
+        logger.info("Downloaded from YouTube: %s", q)
+        return hit
+
+    logger.warning("All audio sources failed for query: %s", q)
+    return None
+
+
+async def download_track_audio(track: dict, tmpdir: str) -> str | None:
+    loop = asyncio.get_running_loop()
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or "").strip()
+    queries = []
+    if artist and title:
+        queries.append(f"{artist} {title}")
+        queries.append(f"{title} {artist}")
+    elif title:
+        queries.append(title)
+    for q in queries:
+        dl = await loop.run_in_executor(None, download_audio_by_query_sync, q, tmpdir)
+        if dl and os.path.exists(dl["path"]):
+            return dl["path"]
+    return None
 
 
 async def extract_audio_clip(
@@ -906,16 +1133,17 @@ async def send_song_package(
     track: dict,
     audio_path: str | None = None,
 ) -> None:
-    """Send song audio + sleek card with Lyrics & Similar buttons + Powered by @txpuw."""
+    """Send song audio + sleek card with Lyrics & Similar buttons + footer."""
     title = track.get("title") or "Unknown"
     artist = track.get("artist") or ""
     tid = cache_track(track)
+    record_history(user_id, track)
     markup = song_buttons(tid, user_id)
 
     caption_lines = [f"<b>{t(user_id, 'found_header')}</b>"]
-    caption_lines.append(f"🎶 <b>{title}</b>")
+    caption_lines.append(f"🎵 <b>{title}</b>")
     if artist:
-        caption_lines.append(f"👤 {artist}")
+        caption_lines.append(f"🎤 {artist}")
     if track.get("album"):
         caption_lines.append(f"💿 {track['album']}")
     caption = "\n".join(caption_lines)
@@ -932,8 +1160,9 @@ async def send_song_package(
                 reply_markup=markup,
             )
     else:
+        logger.warning("Sending text-only song card (no audio file) for %s - %s", artist, title)
         sent = await target_msg.reply_text(
-            caption,
+            f"{caption}\n\n<i>{t(user_id, 'song_dl_failed')}</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
         )
@@ -947,18 +1176,159 @@ async def send_song_package(
     await send_powered_by(target_msg)
 
 
+async def get_personalized_recommendations(user_id: int) -> list[dict]:
+    """Use Gemini to suggest 6 tracks tailored to the user's listening & liked history."""
+    if not GEMINI_API_KEY:
+        return []
+    liked = LIKED_TRACKS.get(user_id, [])[:10]
+    hist = USER_HISTORY.get(user_id, [])[:15]
+    seed_lines = []
+    seen = set()
+    for tr in liked + hist:
+        key = f"{tr.get('artist', '').strip()} - {tr.get('title', '').strip()}".strip(" -")
+        if key and key.lower() not in seen:
+            seen.add(key.lower())
+            seed_lines.append(key)
+
+    if seed_lines:
+        prompt = (
+            "Based on the user's recent listening & liked songs below, recommend 6 songs "
+            "that strongly match their vibe, genre, language mix, and energy. "
+            "Do NOT repeat the exact same songs. "
+            "Return ONLY a JSON array of objects with keys \"artist\" and \"title\".\n\n"
+            "User's taste:\n- " + "\n- ".join(seed_lines[:15])
+        )
+    else:
+        prompt = (
+            "The user is new. Recommend 6 diverse, catchy, popular songs "
+            "(mix of international pop/hip-hop/chill and modern Persian hits). "
+            "Return ONLY a JSON array of objects with keys \"artist\" and \"title\"."
+        )
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": "You are a music curator. Output valid JSON array ONLY."}]
+        },
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.9, "maxOutputTokens": 600},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = "".join(p.get("text", "") for p in parts).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            return []
+        result = []
+        for x in items[:6]:
+            if isinstance(x, dict) and x.get("title"):
+                result.append(
+                    {
+                        "title": str(x.get("title")).strip(),
+                        "artist": str(x.get("artist") or "").strip(),
+                        "shazam_key": "",
+                        "album": "",
+                    }
+                )
+        return result
+    except Exception as exc:
+        logger.warning("Gemini recommendations failed: %s", exc)
+        return []
+
+
+def admin_main_markup() -> InlineKeyboardMarkup:
+    ai_icon = "🟢" if BOT_CONFIG.get("ai_chat", True) else "🔴"
+    mt_icon = "🟠" if BOT_CONFIG.get("maintenance", False) else "⚪️"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("👥 کاربران", callback_data="adm:users"),
+                InlineKeyboardButton("📊 آمار", callback_data="adm:stats"),
+            ],
+            [
+                InlineKeyboardButton("📢 پیام همگانی", callback_data="adm:broadcast"),
+                InlineKeyboardButton("✏️ تغییر فوتر", callback_data="adm:footer"),
+            ],
+            [
+                InlineKeyboardButton(f"{ai_icon} چت هوشمند", callback_data="adm:toggle_ai"),
+                InlineKeyboardButton(f"{mt_icon} حالت تعمیرات", callback_data="adm:toggle_mt"),
+            ],
+        ]
+    )
+
+
+async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if update.effective_user.id != OWNER_ID:
+        return
+    ADMIN_STATE.pop(OWNER_ID, None)
+    await update.message.reply_text(
+        f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
+        f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
+        f"🏷 فوتر فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_main_markup(),
+    )
+
+
+async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not update.effective_user:
+        return
+    track_user(update, inc_request=True)
+    user_id = update.effective_user.id
+    lang = get_lang(user_id)
+    header = {
+        "fa": "🎯 <b>پیشنهادهای ویژه بر اساس سلیقه‌ی تو:</b>\nروی هر کدوم بزن تا کامل دانلود و برات ارسال بشه 🎧",
+        "en": "🎯 <b>Picked for your taste:</b>\nTap any song to get the full audio 🎧",
+        "ru": "🎯 <b>Подобрано по твоему вкусу:</b>\nНажми на трек, чтобы получить полную версию 🎧",
+        "tr": "🎯 <b>Tarzına özel öneriler:</b>\nİstediğine dokun, hemen gelsin 🎧",
+        "ar": "🎯 <b>مقترحات على ذوقك:</b>\nاضغط على أي أغنية لتحميلها كاملة 🎧",
+        "de": "🎯 <b>Passend zu deinem Geschmack:</b>\nTippe auf einen Song für die volle Datei 🎧",
+    }.get(lang, "🎯 <b>Picked for your taste:</b>")
+
+    async with hourglass(msg):
+        recs = await get_personalized_recommendations(user_id)
+
+    if not recs:
+        await msg.reply_text(t(user_id, "error"))
+        return
+
+    REC_SESSIONS[user_id] = recs
+    rows = []
+    for i, tr in enumerate(recs):
+        lbl = f"🎵 {tr['artist']} — {tr['title']}" if tr.get("artist") else f"🎵 {tr['title']}"
+        rows.append([InlineKeyboardButton(lbl[:60], callback_data=f"rec:{i}")])
+    await msg.reply_text(
+        header,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    track_user(update)
     user_id = update.effective_user.id if update.effective_user else None
     if user_id and user_id in USER_LANG:
         await update.message.reply_text(
-            f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n{t(user_id, 'welcome')}",
+            f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
             parse_mode=ParseMode.HTML,
+            reply_markup=main_reply_keyboard(user_id),
         )
         return
     await update.message.reply_text(
-        f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n"
+        f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
         "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
         parse_mode=ParseMode.HTML,
         reply_markup=language_markup(),
@@ -968,8 +1338,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    track_user(update)
     await update.message.reply_text(
-        f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n"
+        f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n"
         "زبان خود را انتخاب کنید / Choose your language / Выберите язык:",
         parse_mode=ParseMode.HTML,
         reply_markup=language_markup(),
@@ -1012,10 +1383,119 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         code = data.split(":", 1)[1]
         if code in LANGUAGES and user_id:
             USER_LANG[user_id] = code
+            save_state()
         await query.edit_message_text(
-            f"🎧 <b>{BOT_DISPLAY_NAME}</b>\n\n{t(user_id, 'welcome')}",
+            f"🎧 <b>{BOT_DISPLAY_NAME}</b> 🎶\n\n{t(user_id, 'welcome')}",
             parse_mode=ParseMode.HTML,
         )
+        await query.message.reply_text(
+            "🎵",
+            reply_markup=main_reply_keyboard(user_id),
+        )
+        return
+
+    if data.startswith("adm:"):
+        if user_id != OWNER_ID:
+            await query.answer()
+            return
+        action = data.split(":", 1)[1]
+        await query.answer()
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 برگشت به پنل", callback_data="adm:home")]])
+        if action == "home":
+            ADMIN_STATE.pop(OWNER_ID, None)
+            await query.edit_message_text(
+                f"🛠 <b>پنل مدیریت {BOT_DISPLAY_NAME}</b>\n\n"
+                f"👥 کاربران: <b>{len(USERS_DB)}</b>\n"
+                f"🏷 فوتر فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_main_markup(),
+            )
+        elif action == "users":
+            if not USERS_DB:
+                await query.edit_message_text("هنوز کاربری ثبت نشده.", reply_markup=back_kb)
+                return
+            sorted_users = sorted(
+                USERS_DB.values(), key=lambda x: x.get("last_seen", 0), reverse=True
+            )
+            lines = [f"👥 <b>لیست کاربران ({len(sorted_users)})</b>\n"]
+            for i, u in enumerate(sorted_users[:40], start=1):
+                un = f"@{u['username']}" if u.get("username") else "—"
+                lines.append(
+                    f"{i}. <b>{u.get('name', 'User')}</b> ({un})\n"
+                    f"   ID: <code>{u['id']}</code> | زبان: {u.get('lang', 'fa')} | درخواست: {u.get('requests', 0)}"
+                )
+            if len(sorted_users) > 40:
+                lines.append(f"\n... و {len(sorted_users) - 40} کاربر دیگر")
+            await query.edit_message_text(
+                "\n".join(lines)[:4000], parse_mode=ParseMode.HTML, reply_markup=back_kb
+            )
+        elif action == "stats":
+            total_reqs = sum(int(u.get("requests", 0)) for u in USERS_DB.values())
+            total_likes = sum(len(v) for v in LIKED_TRACKS.values())
+            total_hist = sum(len(v) for v in USER_HISTORY.values())
+            up_min = int((time.time() - BOT_START_TIME) // 60)
+            up_str = f"{up_min // 60}h {up_min % 60}m"
+            ai_st = "روشن 🟢" if BOT_CONFIG.get("ai_chat", True) else "خاموش 🔴"
+            mt_st = "فعال 🟠" if BOT_CONFIG.get("maintenance", False) else "غیرفعال ⚪️"
+            await query.edit_message_text(
+                f"📊 <b>آمار {BOT_DISPLAY_NAME}</b>\n\n"
+                f"👥 تعداد کاربران: <b>{len(USERS_DB)}</b>\n"
+                f"📨 کل درخواست‌ها: <b>{total_reqs}</b>\n"
+                f"❤️ کل لایک‌ها: <b>{total_likes}</b>\n"
+                f"🎧 تاریخچه پخش: <b>{total_hist}</b>\n"
+                f"⏱ آپتایم: <b>{up_str}</b>\n"
+                f"🤖 چت هوشمند: {ai_st}\n"
+                f"🛠 حالت تعمیرات: {mt_st}\n"
+                f"🏷 فوتر: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=back_kb,
+            )
+        elif action == "broadcast":
+            ADMIN_STATE[OWNER_ID] = "broadcast"
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو", callback_data="adm:home")]])
+            await query.edit_message_text(
+                "📢 پیامی که می‌خوای برای <b>همه کاربران</b> ارسال بشه رو الان بفرست:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+        elif action == "footer":
+            ADMIN_STATE[OWNER_ID] = "set_footer"
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو", callback_data="adm:home")]])
+            await query.edit_message_text(
+                f"✏️ متن فوتر جدید رو بفرست (فعلی: <code>{BOT_CONFIG.get('footer', POWERED_BY_TEXT)}</code>)\n"
+                "برای حذف فوتر کلمه <code>off</code> بفرست.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
+            )
+        elif action == "toggle_ai":
+            BOT_CONFIG["ai_chat"] = not BOT_CONFIG.get("ai_chat", True)
+            save_state()
+            await query.edit_message_reply_markup(reply_markup=admin_main_markup())
+        elif action == "toggle_mt":
+            BOT_CONFIG["maintenance"] = not BOT_CONFIG.get("maintenance", False)
+            save_state()
+            await query.edit_message_reply_markup(reply_markup=admin_main_markup())
+        return
+
+    if data.startswith("rec:"):
+        await query.answer()
+        idx = int(data.split(":", 1)[1])
+        recs = REC_SESSIONS.get(user_id or 0, [])
+        if idx < 0 or idx >= len(recs):
+            return
+        track = recs[idx]
+        track_user(update, inc_request=True)
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
+        )
+        async with hourglass(query.message):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    await send_song_package(query.message, user_id, track, audio_path)
+                except Exception as exc:
+                    logger.exception("Recommended track download failed: %s", exc)
+                    await query.message.reply_text(t(user_id, "song_dl_failed"))
         return
 
     if data.startswith("lik:"):
@@ -1031,9 +1511,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         if existing_idx is not None:
             user_likes.pop(existing_idx)
+            save_state()
             await query.answer(t(user_id, "liked_removed"))
         else:
             user_likes.insert(0, dict(track))
+            save_state()
             await query.answer(t(user_id, "liked_added"))
         try:
             await query.edit_message_reply_markup(reply_markup=song_buttons(tid, user_id))
@@ -1048,29 +1530,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if idx < 0 or idx >= len(items):
             return
         track = items[idx]
+        track_user(update, inc_request=True)
         await context.bot.send_chat_action(
             chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            try:
-                loop = asyncio.get_running_loop()
-                q_str = f"{track.get('artist', '')} {track['title']}".strip()
-                dl_song = await loop.run_in_executor(
-                    None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
-                )
-                if not dl_song:
-                    dl_song = await loop.run_in_executor(
-                        None, download_audio_by_query_sync, q_str, tmpdir
-                    )
-                audio_path = (
-                    dl_song["path"]
-                    if (dl_song and os.path.exists(dl_song["path"]))
-                    else None
-                )
-                await send_song_package(query.message, user_id, track, audio_path)
-            except Exception as exc:
-                logger.exception("Liked track download failed: %s", exc)
-                await query.message.reply_text(t(user_id, "song_dl_failed"))
+        async with hourglass(query.message):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    await send_song_package(query.message, user_id, track, audio_path)
+                except Exception as exc:
+                    logger.exception("Liked track download failed: %s", exc)
+                    await query.message.reply_text(t(user_id, "song_dl_failed"))
         return
 
     if data.startswith("lyr:"):
@@ -1205,32 +1676,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if idx < 0 or idx >= len(session["tracks"]):
             return
         track = session["tracks"][idx]
+        track_user(update, inc_request=True)
         await context.bot.send_chat_action(
             chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            try:
-                loop = asyncio.get_running_loop()
-                q_str = f"{track.get('artist', '')} {track['title']}".strip()
-                dl_song = await loop.run_in_executor(
-                    None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
-                )
-                if not dl_song:
-                    dl_song = await loop.run_in_executor(
-                        None, download_audio_by_query_sync, q_str, tmpdir
-                    )
-                audio_path = (
-                    dl_song["path"]
-                    if (dl_song and os.path.exists(dl_song["path"]))
-                    else None
-                )
-                if not audio_path:
+        async with hourglass(query.message):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    if not audio_path:
+                        await query.message.reply_text(t(user_id, "song_dl_failed"))
+                        return
+                    await send_song_package(query.message, user_id, track, audio_path)
+                except Exception as exc:
+                    logger.exception("Similar song full download failed: %s", exc)
                     await query.message.reply_text(t(user_id, "song_dl_failed"))
-                    return
-                await send_song_package(query.message, user_id, track, audio_path)
-            except Exception as exc:
-                logger.exception("Similar song full download failed: %s", exc)
-                await query.message.reply_text(t(user_id, "song_dl_failed"))
         return
 
 
@@ -1239,6 +1699,7 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     if not msg:
         return
     user_id = update.effective_user.id if update.effective_user else None
+    track_user(update, inc_request=True)
 
     audio_only = bool(AUDIO_ONLY_DOMAIN_REGEX.search(url))
     await context.bot.send_chat_action(
@@ -1246,76 +1707,68 @@ async def handle_media_link(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         action=ChatAction.UPLOAD_VOICE if audio_only else ChatAction.UPLOAD_VIDEO,
     )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        try:
-            loop = asyncio.get_running_loop()
-            info = await loop.run_in_executor(
-                None, download_media_sync, url, tmpdir, audio_only
-            )
-            media_path = info["path"]
-            if not os.path.exists(media_path):
-                raise FileNotFoundError("Downloaded file missing")
-
-            file_size = os.path.getsize(media_path)
-            if file_size > MAX_FILE_BYTES:
-                await msg.reply_text(t(user_id, "too_big"))
-                return
-
-            # Identify the REAL song used in the video across multiple time windows
-            track = await identify_song_multi_window(media_path, tmpdir)
-
-            # 1) Send video (unless audio-only source)
-            if not audio_only:
-                vid_caption = (info["title"][:160]) if info["title"] and info["title"] != "media" else None
-                with open(media_path, "rb") as f:
-                    sent_vid = await msg.reply_video(
-                        video=f,
-                        caption=vid_caption,
-                        supports_streaming=True,
-                    )
-                remember_msg(
-                    sent_vid.chat_id,
-                    sent_vid.message_id,
-                    {
-                        "type": "video",
-                        "title": info["title"],
-                        "url": url,
-                        "song_title": track["title"] if track else "",
-                        "song_artist": track["artist"] if track else "",
-                    },
+    async with hourglass(msg):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                loop = asyncio.get_running_loop()
+                info = await loop.run_in_executor(
+                    None, download_media_sync, url, tmpdir, audio_only
                 )
+                media_path = info["path"]
+                if not os.path.exists(media_path):
+                    raise FileNotFoundError("Downloaded file missing")
 
-            # 2) Send the ACTUAL identified song MP3 (never raw ripped video audio!)
-            if track:
-                full_audio_path = media_path if audio_only else None
-                if not full_audio_path:
-                    await context.bot.send_chat_action(
-                        chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
-                    )
-                    q_str = f"{track.get('artist', '')} {track['title']}".strip()
-                    dl_song = await loop.run_in_executor(
-                        None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
-                    )
-                    if not dl_song:
-                        dl_song = await loop.run_in_executor(
-                            None, download_audio_by_query_sync, q_str, tmpdir
+                file_size = os.path.getsize(media_path)
+                if file_size > MAX_FILE_BYTES:
+                    await msg.reply_text(t(user_id, "too_big"))
+                    return
+
+                # Identify the REAL song used in the video across multiple time windows
+                track = await identify_song_multi_window(media_path, tmpdir)
+
+                # 1) Send video (unless audio-only source)
+                if not audio_only:
+                    vid_caption = (info["title"][:160]) if info["title"] and info["title"] != "media" else None
+                    with open(media_path, "rb") as f:
+                        sent_vid = await msg.reply_video(
+                            video=f,
+                            caption=vid_caption,
+                            supports_streaming=True,
                         )
-                    if dl_song and os.path.exists(dl_song["path"]):
-                        full_audio_path = dl_song["path"]
-                await send_song_package(msg, user_id, track, full_audio_path)
-            elif audio_only:
-                fallback_track = {
-                    "title": info["title"][:64],
-                    "artist": info["uploader"][:64],
-                    "shazam_key": "",
-                    "album": "",
-                }
-                await send_song_package(msg, user_id, fallback_track, media_path)
-            else:
-                await msg.reply_text(t(user_id, "video_no_song"))
-        except Exception as exc:
-            logger.exception("Media download failed for %s: %s", url, exc)
-            await msg.reply_text(t(user_id, "dl_failed"))
+                    remember_msg(
+                        sent_vid.chat_id,
+                        sent_vid.message_id,
+                        {
+                            "type": "video",
+                            "title": info["title"],
+                            "url": url,
+                            "song_title": track["title"] if track else "",
+                            "song_artist": track["artist"] if track else "",
+                        },
+                    )
+
+                # 2) Send the ACTUAL identified song MP3 (SoundCloud + YouTube multi-client!)
+                if track:
+                    full_audio_path = media_path if audio_only else None
+                    if not full_audio_path:
+                        await context.bot.send_chat_action(
+                            chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
+                        )
+                        full_audio_path = await download_track_audio(track, tmpdir)
+                    await send_song_package(msg, user_id, track, full_audio_path)
+                elif audio_only:
+                    fallback_track = {
+                        "title": info["title"][:64],
+                        "artist": info["uploader"][:64],
+                        "shazam_key": "",
+                        "album": "",
+                    }
+                    await send_song_package(msg, user_id, fallback_track, media_path)
+                else:
+                    await msg.reply_text(t(user_id, "video_no_song"))
+            except Exception as exc:
+                logger.exception("Media download failed for %s: %s", url, exc)
+                await msg.reply_text(t(user_id, "dl_failed"))
 
 
 async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1324,41 +1777,30 @@ async def handle_uploaded_media(update: Update, context: ContextTypes.DEFAULT_TY
     if not msg:
         return
     user_id = update.effective_user.id if update.effective_user else None
+    track_user(update, inc_request=True)
 
     tg_obj = msg.audio or msg.voice or msg.video or msg.video_note
     if not tg_obj:
         return
 
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        try:
-            tg_file = await context.bot.get_file(tg_obj.file_id)
-            raw_path = os.path.join(tmpdir, "incoming_media")
-            await tg_file.download_to_drive(raw_path)
+    async with hourglass(msg):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                tg_file = await context.bot.get_file(tg_obj.file_id)
+                raw_path = os.path.join(tmpdir, "incoming_media")
+                await tg_file.download_to_drive(raw_path)
 
-            track = await identify_song_multi_window(raw_path, tmpdir)
-            if not track:
-                await msg.reply_text(t(user_id, "not_found"))
-                return
+                track = await identify_song_multi_window(raw_path, tmpdir)
+                if not track:
+                    await msg.reply_text(t(user_id, "not_found"))
+                    return
 
-            loop = asyncio.get_running_loop()
-            q_str = f"{track.get('artist', '')} {track['title']}".strip()
-            dl_song = await loop.run_in_executor(
-                None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
-            )
-            if not dl_song:
-                dl_song = await loop.run_in_executor(
-                    None, download_audio_by_query_sync, q_str, tmpdir
-                )
-            audio_path = (
-                dl_song["path"]
-                if (dl_song and os.path.exists(dl_song["path"]))
-                else None
-            )
-            await send_song_package(msg, user_id, track, audio_path)
-        except Exception as exc:
-            logger.exception("Uploaded media recognition failed: %s", exc)
-            await msg.reply_text(t(user_id, "error"))
+                audio_path = await download_track_audio(track, tmpdir)
+                await send_song_package(msg, user_id, track, audio_path)
+            except Exception as exc:
+                logger.exception("Uploaded media recognition failed: %s", exc)
+                await msg.reply_text(t(user_id, "error"))
 
 
 def build_reply_context(msg) -> str:
@@ -1388,8 +1830,52 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not msg or not msg.text:
         return
     user_id = update.effective_user.id if update.effective_user else None
-
     text = msg.text.strip()
+
+    # Admin pending input states (broadcast / set_footer)
+    if user_id == OWNER_ID and OWNER_ID in ADMIN_STATE:
+        mode = ADMIN_STATE.pop(OWNER_ID)
+        if mode == "set_footer":
+            BOT_CONFIG["footer"] = "" if text.lower() == "off" else text
+            save_state()
+            await msg.reply_text(
+                f"✅ فوتر آپدیت شد: <code>{BOT_CONFIG['footer'] or '(خاموش)'}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_main_markup(),
+            )
+            return
+        if mode == "broadcast":
+            sent_ok = 0
+            sent_fail = 0
+            async with hourglass(msg):
+                for uid in list(USERS_DB.keys()):
+                    try:
+                        await context.bot.send_message(chat_id=uid, text=text)
+                        sent_ok += 1
+                    except Exception:
+                        sent_fail += 1
+            await msg.reply_text(
+                f"📢 ارسال همگانی تموم شد!\n✅ موفق: <b>{sent_ok}</b>\n❌ ناموفق: <b>{sent_fail}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_main_markup(),
+            )
+            return
+
+    track_user(update)
+
+    # Maintenance mode guard
+    if BOT_CONFIG.get("maintenance", False) and user_id != OWNER_ID:
+        await msg.reply_text("🛠 ربات موقتاً در حال به‌روزرسانیه، چند دقیقه دیگه دوباره امتحان کن! 🎧")
+        return
+
+    # Persistent bottom keyboard buttons
+    if text in FORYOU_BUTTON_TEXTS:
+        await cmd_foryou(update, context)
+        return
+    if text in LIKED_BUTTON_TEXTS:
+        await cmd_liked(update, context)
+        return
+
     urls = URL_REGEX.findall(text)
     media_urls = [u for u in urls if MEDIA_DOMAIN_REGEX.search(u)]
 
@@ -1408,10 +1894,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "shazam_key": "",
                 "album": "",
             }
-            await send_song_package(msg, user_id, track, None)
+            async with hourglass(msg):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    await send_song_package(msg, user_id, track, audio_path)
             return
         if meta and meta.get("type") == "song":
-            await send_song_package(msg, user_id, TRACK_CACHE.get(meta.get("track_id", ""), meta), None)
+            tr = TRACK_CACHE.get(meta.get("track_id", ""), meta)
+            async with hourglass(msg):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    audio_path = await download_track_audio(tr, tmpdir)
+                    await send_song_package(msg, user_id, tr, audio_path)
             return
         if rep.video or rep.audio or rep.voice:
             # Download replied media & run multi-window Shazam
@@ -1419,29 +1912,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await context.bot.send_chat_action(
                 chat_id=msg.chat_id, action=ChatAction.UPLOAD_VOICE
             )
-            with tempfile.TemporaryDirectory() as tmpdir:
-                try:
-                    tg_file = await context.bot.get_file(tg_obj.file_id)
-                    raw_path = os.path.join(tmpdir, "replied_media")
-                    await tg_file.download_to_drive(raw_path)
-                    track = await identify_song_multi_window(raw_path, tmpdir)
-                    if track:
-                        loop = asyncio.get_running_loop()
-                        q_str = f"{track.get('artist', '')} {track['title']}".strip()
-                        dl_song = await loop.run_in_executor(
-                            None, download_audio_by_query_sync, f"{q_str} official audio", tmpdir
-                        )
-                        if not dl_song:
-                            dl_song = await loop.run_in_executor(
-                                None, download_audio_by_query_sync, q_str, tmpdir
-                            )
-                        audio_path = dl_song["path"] if (dl_song and os.path.exists(dl_song["path"])) else None
-                        await send_song_package(msg, user_id, track, audio_path)
-                        return
-                except Exception as exc:
-                    logger.warning("Replied media recognition failed: %s", exc)
+            async with hourglass(msg):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    try:
+                        tg_file = await context.bot.get_file(tg_obj.file_id)
+                        raw_path = os.path.join(tmpdir, "replied_media")
+                        await tg_file.download_to_drive(raw_path)
+                        track = await identify_song_multi_window(raw_path, tmpdir)
+                        if track:
+                            audio_path = await download_track_audio(track, tmpdir)
+                            await send_song_package(msg, user_id, track, audio_path)
+                            return
+                    except Exception as exc:
+                        logger.warning("Replied media recognition failed: %s", exc)
             await msg.reply_text(t(user_id, "not_found"))
             return
+
+    if not BOT_CONFIG.get("ai_chat", True):
+        return
 
     await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
     reply_ctx = build_reply_context(msg)
@@ -1469,6 +1957,7 @@ async def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
 
+    load_state()
     web_app = web.Application()
     web_app.router.add_get("/", health_handler)
     runner = web.AppRunner(web_app)
@@ -1481,6 +1970,8 @@ async def main() -> None:
     bot_app.add_handler(CommandHandler("start", cmd_start))
     bot_app.add_handler(CommandHandler("lang", cmd_lang))
     bot_app.add_handler(CommandHandler("liked", cmd_liked))
+    bot_app.add_handler(CommandHandler("foryou", cmd_foryou))
+    bot_app.add_handler(CommandHandler("admin", cmd_admin))
     bot_app.add_handler(CallbackQueryHandler(on_callback))
     bot_app.add_handler(
         MessageHandler(
