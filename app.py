@@ -98,6 +98,11 @@ USER_LANG: dict[int, str] = {}
 USERS_DB: dict[int, dict] = {}
 USER_HISTORY: dict[int, list[dict]] = {}  # user_id -> recent tracks (max 30)
 REC_SESSIONS: dict[int, list[dict]] = {}  # user_id -> latest recommended tracks
+SEARCH_SESSIONS: dict[str, list[dict]] = {}  # sid -> search result track dicts
+CHAT_GREETINGS_REGEX = re.compile(
+    r"^\s*(?:سلام|سل|درود|خوبی|چطوری|چخبرا|چخبر|مرسی|ممنون|دمت\s*گرم|اوکی|باشه|حله|آره|اره|نه|چشم|خدافظ|بای|hi|hello|hey|yo|ok|okay|thanks|thank\s*you|bye|привет|как\s*дела|merhaba|selam|مرحبا|hallo)\s*[!?.،؛]*\s*$",
+    re.IGNORECASE,
+)
 BOT_CONFIG: dict = {
     "footer": POWERED_BY_TEXT,
     "ai_chat": True,
@@ -1634,6 +1639,151 @@ async def cmd_foryou(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     track_temp_msg(sent_rec)
 
 
+async def search_tracks_catalog(query: str, limit: int = 8) -> list[dict]:
+    """Search free keyless music APIs (iTunes + Deezer) for matching tracks."""
+    q = (query or "").strip()
+    if len(q) < 2:
+        return []
+
+    async def _search_itunes(client: httpx.AsyncClient) -> list[dict]:
+        try:
+            r = await client.get(
+                "https://itunes.apple.com/search",
+                params={"term": q, "entity": "song", "limit": 10},
+            )
+            if r.status_code != 200:
+                return []
+            items = r.json().get("results", [])
+            out = []
+            for it in items:
+                title = (it.get("trackName") or "").strip()
+                artist = (it.get("artistName") or "").strip()
+                if not title:
+                    continue
+                ms = int(it.get("trackTimeMillis") or 0)
+                out.append(
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "album": (it.get("collectionName") or "").strip(),
+                        "duration": ms // 1000 if ms else 0,
+                        "shazam_key": "",
+                        "preview_url": (it.get("previewUrl") or "").strip(),
+                        "source": "itunes",
+                    }
+                )
+            return out
+        except Exception as exc:
+            logger.warning("iTunes search failed: %s", exc)
+            return []
+
+    async def _search_deezer(client: httpx.AsyncClient) -> list[dict]:
+        try:
+            r = await client.get(
+                "https://api.deezer.com/search",
+                params={"q": q, "limit": 10},
+            )
+            if r.status_code != 200:
+                return []
+            items = r.json().get("data", [])
+            out = []
+            for it in items:
+                title = (it.get("title") or "").strip()
+                artist = ((it.get("artist") or {}).get("name") or "").strip()
+                if not title:
+                    continue
+                out.append(
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "album": ((it.get("album") or {}).get("title") or "").strip(),
+                        "duration": int(it.get("duration") or 0),
+                        "shazam_key": "",
+                        "preview_url": (it.get("preview") or "").strip(),
+                        "source": "deezer",
+                    }
+                )
+            return out
+        except Exception as exc:
+            logger.warning("Deezer search failed: %s", exc)
+            return []
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        it_res, dz_res = await asyncio.gather(
+            _search_itunes(client), _search_deezer(client)
+        )
+
+    seen: set[tuple[str, str]] = set()
+    merged: list[dict] = []
+    # Interleave so both catalogs contribute cleanly
+    for pair in zip(it_res + [None] * len(dz_res), dz_res + [None] * len(it_res)):
+        for tr in pair:
+            if not tr:
+                continue
+            key = (tr["artist"].lower().strip(), tr["title"].lower().strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(tr)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
+def _format_dur(sec: int) -> str:
+    if not sec or sec <= 0:
+        return ""
+    return f" ({sec // 60}:{sec % 60:02d})"
+
+
+async def send_song_search_results(msg, user_id: int | None, query: str) -> bool:
+    """Search catalogs and show inline glass buttons for the user to pick & download."""
+    results = await search_tracks_catalog(query, limit=8)
+    if not results:
+        return False
+    sid = uuid.uuid4().hex[:8]
+    if len(SEARCH_SESSIONS) > 300:
+        SEARCH_SESSIONS.clear()
+    SEARCH_SESSIONS[sid] = results
+
+    rows = []
+    for i, tr in enumerate(results):
+        base = f"{tr['artist']} — {tr['title']}" if tr.get("artist") else tr["title"]
+        dur = _format_dur(int(tr.get("duration") or 0))
+        label = f"🎵 {base}{dur}"
+        if len(label) > 62:
+            label = f"🎵 {base[:58 - len(dur)]}…{dur}"
+        rows.append([InlineKeyboardButton(label, callback_data=f"sr:{sid}:{i}")])
+
+    header = f"🔎 نتایج جستجو برای <b>«{html.escape(query[:60])}»</b>\nروی هر کدوم بزن تا دانلود و ارسال بشه 🎧"
+    sent = await msg.reply_text(
+        header,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+    track_temp_msg(sent)
+    return True
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg:
+        return
+    track_user(update, inc_request=True)
+    user_id = update.effective_user.id if update.effective_user else None
+    if not await is_user_joined(context.bot, user_id):
+        await send_force_join_prompt(msg)
+        return
+    q = " ".join(context.args).strip()
+    if not q:
+        await msg.reply_text("اسم آهنگ یا خواننده رو بنویس، مثلاً:\n<code>/search Blinding Lights</code>", parse_mode=ParseMode.HTML)
+        return
+    async with hourglass(msg):
+        found = await send_song_search_results(msg, user_id, q)
+    if not found:
+        await msg.reply_text(t(user_id, "not_found"))
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
@@ -1843,6 +1993,38 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 parse_mode=ParseMode.HTML,
                 reply_markup=cancel_kb,
             )
+        return
+
+    if data.startswith("sr:"):
+        await query.answer()
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        sid, idx_s = parts[1], parts[2]
+        results = SEARCH_SESSIONS.get(sid, [])
+        try:
+            idx = int(idx_s)
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(results):
+            await query.message.reply_text(t(user_id, "not_found"))
+            return
+        track = results[idx]
+        track_user(update, inc_request=True)
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id, action=ChatAction.UPLOAD_VOICE
+        )
+        async with hourglass(query.message):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    audio_path = await download_track_audio(track, tmpdir)
+                    if audio_path:
+                        await send_song_package(query.message, user_id, track, audio_path)
+                    else:
+                        await query.message.reply_text(t(user_id, "song_dl_failed"))
+                except Exception as exc:
+                    logger.exception("Search result track download failed: %s", exc)
+                    await query.message.reply_text(t(user_id, "song_dl_failed"))
         return
 
     if data.startswith("rec:"):
@@ -2276,18 +2458,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             re.search(r"(آهنگ|اهنگ|موزیک|موزيك|song|track|music|پخش|دانلود|بفرست|play|send)", tail, re.IGNORECASE)
         )
         if cleaned_song and has_song_cue:
-            track = {"title": cleaned_song, "artist": "", "shazam_key": "", "album": ""}
+            track_user(update, inc_request=True)
             async with hourglass(msg):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    audio_path = await download_track_audio(track, tmpdir)
-                    if audio_path:
-                        await send_song_package(msg, user_id, track, audio_path)
-                    else:
-                        await msg.reply_text(t(user_id, "not_found"))
+                found = await send_song_search_results(msg, user_id, cleaned_song)
+            if not found:
+                await msg.reply_text(t(user_id, "not_found"))
             return
         if not tail:
             await msg.reply_text("جانم؟ بگو کدوم آهنگ رو می‌خوای برات بیارم 🎧")
             return
+        # If someone calls "تایلر <song name>" directly, try song catalog search first!
+        if len(tail.split()) <= 6 and "?" not in tail and "؟" not in tail and not CHAT_GREETINGS_REGEX.match(tail):
+            async with hourglass(msg):
+                found = await send_song_search_results(msg, user_id, tail)
+            if found:
+                return
         # Otherwise let Gemini answer naturally below
         text = tail
 
@@ -2365,6 +2550,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await msg.reply_text(t(user_id, "not_found"))
             return
 
+    # In private chat, auto-search any short song/artist query via iTunes + Deezer
+    # and display inline glass buttons to pick & download!
+    if (
+        msg.chat.type == "private"
+        and not msg.reply_to_message
+        and not wake_match
+        and len(text) >= 2
+        and len(text.split()) <= 6
+        and "?" not in text
+        and "؟" not in text
+        and not CHAT_GREETINGS_REGEX.match(text)
+    ):
+        async with hourglass(msg):
+            found = await send_song_search_results(msg, user_id, text)
+        if found:
+            return
+
     if not BOT_CONFIG.get("ai_chat", True):
         return
 
@@ -2405,6 +2607,7 @@ async def main() -> None:
 
     bot_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     bot_app.add_handler(CommandHandler("start", cmd_start))
+    bot_app.add_handler(CommandHandler("search", cmd_search))
     bot_app.add_handler(CommandHandler("lang", cmd_lang))
     bot_app.add_handler(CommandHandler("liked", cmd_liked))
     bot_app.add_handler(CommandHandler("foryou", cmd_foryou))
