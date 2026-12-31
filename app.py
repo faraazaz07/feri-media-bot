@@ -87,6 +87,7 @@ BOT_START_TIME = time.time()
 
 # Instagram DM ↔ Telegram linking (persisted in Cloudflare KV)
 IG_PAGE_USERNAME = os.environ.get("IG_PAGE_USERNAME", "mytyler_music").strip().lstrip("@")
+IG_UNIFIED_TOKEN = os.environ.get("IG_UNIFIED_TOKEN", "").strip()
 IG_PAGE_ACCESS_TOKEN = os.environ.get("IG_PAGE_ACCESS_TOKEN", "").strip()
 IG_VERIFY_TOKEN = os.environ.get("IG_VERIFY_TOKEN", "tyler_ig_verify").strip()
 IG_APP_SECRET = os.environ.get("IG_APP_SECRET", "").strip()
@@ -2906,14 +2907,24 @@ async def cmd_ig(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _reply_ig_dm(ig_sender_id: str, text: str) -> None:
-    """Send a short text reply back to the user on Instagram DM via Meta Graph API."""
-    if not IG_PAGE_ACCESS_TOKEN or not ig_sender_id:
+    """Send a short text reply back to the user on Instagram DM via Meta Graph API (Unified Login or Page token)."""
+    token = IG_UNIFIED_TOKEN or IG_PAGE_ACCESS_TOKEN
+    if not token or not ig_sender_id:
         return
+    use_ig_graph = token.startswith("IG")
+    url = (
+        "https://graph.instagram.com/v21.0/me/messages"
+        if use_ig_graph
+        else "https://graph.facebook.com/v21.0/me/messages"
+    )
+    headers = {"Authorization": f"Bearer {token}"} if use_ig_graph else {}
+    params = {} if use_ig_graph else {"access_token": token}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(
-                "https://graph.facebook.com/v21.0/me/messages",
-                params={"access_token": IG_PAGE_ACCESS_TOKEN},
+                url,
+                headers=headers,
+                params=params,
                 json={
                     "recipient": {"id": ig_sender_id},
                     "message": {"text": text[:900]},
