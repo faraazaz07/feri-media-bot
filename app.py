@@ -3054,8 +3054,7 @@ async def deliver_ig_media_to_telegram(tg_id: int, ig_sender_id: str, media_url:
         except Exception as exc:
             logger.exception("IG DM media delivery failed: %s", exc)
             err_msg = (
-                "⚠️ پستت از دایرکت اینستاگرام رسید، ولی اینستاگرام اجازهٔ دانلود مستقیم این ویدیو رو "
-                "از روی سرور رایگان نداد.\n\n"
+                "⚠️ پستت از دایرکت اینستاگرام رسید، ولی الان نتونستم این ویدیو رو دانلود کنم.\n\n"
                 "می‌تونی یه ریلز دیگه امتحان کنی یا لینکشو همین‌جا بفرستی تا دوباره تلاش کنم."
             )
             try:
