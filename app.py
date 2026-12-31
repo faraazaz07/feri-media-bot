@@ -87,6 +87,8 @@ BOT_START_TIME = time.time()
 
 # Instagram DM ↔ Telegram linking (persisted in Cloudflare KV)
 IG_PAGE_USERNAME = os.environ.get("IG_PAGE_USERNAME", "mytyler_music").strip().lstrip("@")
+IG_BUSINESS_ID = os.environ.get("IG_BUSINESS_ID", "17841440410147902").strip()
+IG_PAGE_ID = os.environ.get("IG_PAGE_ID", "1555195791010835").strip()
 IG_UNIFIED_TOKEN = os.environ.get("IG_UNIFIED_TOKEN", "").strip()
 IG_PAGE_ACCESS_TOKEN = os.environ.get("IG_PAGE_ACCESS_TOKEN", "").strip()
 IG_VERIFY_TOKEN = os.environ.get("IG_VERIFY_TOKEN", "tyler_ig_verify").strip()
@@ -2907,52 +2909,61 @@ async def cmd_ig(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _reply_ig_dm(ig_sender_id: str, text: str) -> None:
-    """Send a short text reply back to the user on Instagram DM via Meta Graph API (Unified Login or Page token)."""
+    """Send a short text reply back to the user on Instagram DM via Meta Graph API (System User / Page / Unified token)."""
     token = IG_UNIFIED_TOKEN or IG_PAGE_ACCESS_TOKEN
     if not token or not ig_sender_id:
         return
     use_ig_graph = token.startswith("IG")
-    url = (
-        "https://graph.instagram.com/v21.0/me/messages"
-        if use_ig_graph
-        else "https://graph.facebook.com/v21.0/me/messages"
-    )
     headers = {"Authorization": f"Bearer {token}"} if use_ig_graph else {}
     params = {} if use_ig_graph else {"access_token": token}
+    candidate_urls = (
+        ["https://graph.instagram.com/v21.0/me/messages"]
+        if use_ig_graph
+        else [
+            f"https://graph.facebook.com/v21.0/{IG_BUSINESS_ID}/messages",
+            f"https://graph.facebook.com/v21.0/{IG_PAGE_ID}/messages",
+        ]
+    )
+    payload = {
+        "recipient": {"id": ig_sender_id},
+        "message": {"text": text[:900]},
+    }
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(
-                url,
-                headers=headers,
-                params=params,
-                json={
-                    "recipient": {"id": ig_sender_id},
-                    "message": {"text": text[:900]},
-                },
-            )
-            if r.status_code >= 400:
-                logger.warning("IG DM reply failed (%d): %s", r.status_code, r.text[:200])
+            for url in candidate_urls:
+                r = await client.post(url, headers=headers, params=params, json=payload)
+                if r.status_code < 400:
+                    return
+                logger.warning("IG DM reply failed (%d) via %s: %s", r.status_code, url, r.text[:200])
     except Exception as exc:
         logger.warning("IG DM reply exception: %s", exc)
 
 
 async def _download_direct_cdn_video(url: str, out_path: str) -> bool:
     """Try direct download of Meta CDN video URLs from Instagram webhook attachments."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "*/*",
+    }
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, headers=headers) as client:
             async with client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    return False
                 ct = (resp.headers.get("content-type") or "").lower()
-                if "text/html" in ct:
+                if resp.status_code != 200 or "text/html" in ct:
+                    logger.info("Direct IG CDN skip: status=%d ct=%s", resp.status_code, ct[:60])
                     return False
                 total = 0
                 with open(out_path, "wb") as f:
                     async for chunk in resp.aiter_bytes(chunk_size=65536):
                         total += len(chunk)
                         if total > MAX_FILE_BYTES:
+                            logger.info("Direct IG CDN too big (>MAX_FILE_BYTES)")
                             return False
                         f.write(chunk)
+                logger.info("Direct IG CDN downloaded %d bytes (ct=%s)", total, ct[:40])
                 return total > 20_000
     except Exception as exc:
         logger.warning("Direct IG CDN download failed: %s", exc)
@@ -3042,7 +3053,16 @@ async def deliver_ig_media_to_telegram(tg_id: int, ig_sender_id: str, media_url:
             await _reply_ig_dm(ig_sender_id, "✅ ارسال شد تو تلگرامت! برو چک کن 🎧")
         except Exception as exc:
             logger.exception("IG DM media delivery failed: %s", exc)
-            await _reply_ig_dm(ig_sender_id, "نتونستم این ویدیو رو دانلود کنم. دوباره تلاش کن یا لینکشو تو تلگرام بفرست.")
+            err_msg = (
+                "⚠️ پستت از دایرکت اینستاگرام رسید، ولی اینستاگرام اجازهٔ دانلود مستقیم این ویدیو رو "
+                "از روی سرور رایگان نداد.\n\n"
+                "می‌تونی یه ریلز دیگه امتحان کنی یا لینکشو همین‌جا بفرستی تا دوباره تلاش کنم."
+            )
+            try:
+                await bot.send_message(chat_id=tg_id, text=err_msg)
+            except Exception:
+                pass
+            await _reply_ig_dm(ig_sender_id, "پستت رسید ولی اینستا اجازه دانلود این ویدیو رو نداد. یه ریلز دیگه تست کن یا لینکشو بفرست تلگرام.")
 
 
 async def ig_webhook_verify(request: web.Request) -> web.Response:
@@ -3119,8 +3139,9 @@ async def ig_webhook_event(request: web.Request) -> web.Response:
             for att in attachments:
                 atype = (att.get("type") or "").lower()
                 apayload = att.get("payload") or {}
+                logger.info("IG attachment: type=%s keys=%s", atype, sorted(apayload.keys()))
                 aurl = (apayload.get("url") or "").strip()
-                if aurl and atype in ("ig_reel", "video", "share", "reel", "media_share", "audio"):
+                if aurl and atype in ("ig_reel", "video", "share", "reel", "media_share", "audio", "ig_post"):
                     media_url = aurl
                     break
             m_url = URL_REGEX.search(text)
